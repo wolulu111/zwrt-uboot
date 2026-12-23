@@ -291,6 +291,52 @@ struct ubi_vol_spec {
 	u8          vol_type;
 	u8          autoresize;
 };
+
+struct zx_raw_flash_ctx {
+	u32       seg_offs[4];
+	u32       seg_sizes[4];
+	u32       nsegs;
+	u32       seg_idx;
+	u32       cur_blk;
+	u32       end_blk;
+	const u8 *data;
+	u32       len;
+	u32       written;
+	bool      tail_clean;
+	bool      clean_dirty_only;
+	u32       done_blks;
+	u32       total_blks;
+};
+
+struct zx_ubi_wrap_ctx {
+	u32                 seg_offs[4];
+	u32                 seg_sizes[4];
+	u32                 nsegs;
+	u32                 seg_idx;
+	u32                 cur_blk;
+	u32                 image_seq;
+	u64                 sqnum;
+	struct ubi_vol_spec vols[4];
+	u32                 vol_lebs[4];
+	u32                 nvols;
+	u8                  phase;
+	u32                 vtbl_idx;
+	u32                 vol_idx;
+	u32                 leb_idx;
+	u32                 done_blks;
+	u32                 total_blks;
+};
+
+int zx_nand_raw_ctx_init(struct zx_raw_flash_ctx *ctx, u32 part_off, u32 part_sz,
+			 const u8 *data, u32 len, bool tail_clean);
+int zx_nand_raw_part_ctx_init(struct zx_raw_flash_ctx *ctx, const char *part_name,
+			      const u8 *data, u32 len, bool tail_clean);
+int zx_nand_raw_concat_ctx_init(struct zx_raw_flash_ctx *ctx, const u8 *data, u32 len);
+int zx_nand_raw_ctx_step(struct zx_raw_flash_ctx *ctx);
+int zx_nand_ubi_wrap_ctx_init(struct zx_ubi_wrap_ctx *ctx, const char *part_name,
+			      const struct ubi_vol_spec *vols, u32 nvols, bool is_concat);
+int zx_nand_ubi_wrap_ctx_step(struct zx_ubi_wrap_ctx *ctx);
+
 int zx_nand_ubi_wrap_flash(const char *part_name, const struct ubi_vol_spec *vols, u32 nvols);
 bool zx_nand_has_concat_ubi(void);
 int zx_nand_ubi_wrap_flash_concat(const struct ubi_vol_spec *vols, u32 nvols);

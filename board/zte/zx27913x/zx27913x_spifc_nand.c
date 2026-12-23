@@ -114,6 +114,7 @@ static const struct zx_spinand_chip_entry g_chip_table[] = {
 
 static struct zx_spinand_info g_info;
 static u8  g_cur_die = 0xff;
+static u8  g_die_unlocked_mask;
 static u8  g_bbt_probed[SPINAND_MAX_BLKS / 8];
 static u8  g_bbt_bad[SPINAND_MAX_BLKS / 8];
 static u32 g_fence_max_page = 0x10000000U / SPINAND_PAGE_SIZE;
@@ -516,18 +517,29 @@ static noinline int spinand_select_die(u32 page)
 
 static __maybe_unused int spinand_unlock_die(void)
 {
+	u8 die_bit = BIT((g_cur_die == 0xffU) ? 0U : (g_cur_die & 1U));
 	u8 lock = 0;
-	int ret = spinand_get_feat(FEAT_BLOCK_LOCK, &lock);
+	int ret;
 
-	if (ret || !lock)
+	if (g_die_unlocked_mask & die_bit)
+		return 0;
+	ret = spinand_get_feat(FEAT_BLOCK_LOCK, &lock);
+	if (ret)
 		return ret;
+	if (!lock) {
+		g_die_unlocked_mask |= die_bit;
+		return 0;
+	}
 	if (g_info.flags & BIT(0)) {
 		if ((ret = spinand_set_feat(FEAT_BLOCK_LOCK, lock | 0x02)))
 			return ret;
 		if ((ret = spinand_set_feat(FEAT_BLOCK_LOCK, (lock & 0x7f) | 0x02)))
 			return ret;
 	}
-	return spinand_set_feat(FEAT_BLOCK_LOCK, 0x00);
+	ret = spinand_set_feat(FEAT_BLOCK_LOCK, 0x00);
+	if (!ret)
+		g_die_unlocked_mask |= die_bit;
+	return ret;
 }
 
 /* Reconstructed 1:1 from reference 6-mode ECC status decoder @ 0x81008e34..0x81008f58 */
@@ -617,6 +629,7 @@ int zx_spifc_init(void)
 	memset(g_bbt_probed, 0, sizeof(g_bbt_probed));
 	memset(g_bbt_bad, 0, sizeof(g_bbt_bad));
 	g_cur_die = 0xff;
+	g_die_unlocked_mask = 0;
 
 #if !BOARD_IS_ZX279132
 	/*
@@ -855,6 +868,7 @@ void zx_spifc_quiesce_for_linux(void)
 	}
 	sfc_wr(SFC_INT_EN, 0);
 	sfc_wr(SFC_INT_CLR, 0xffU);
+	g_die_unlocked_mask = 0;
 }
 
 noinline int zx_spifc_read_page_raw(u32 page, u8 *buf, u32 col, u32 len, u8 *ecc_level_out)
@@ -1700,72 +1714,214 @@ int zwpt_save_custom_spec(const char *spec, u32 *seq_out)
 	return 0;
 }
 
-int zx_nand_flash_range(u32 part_off, u32 part_sz, const u8 *data, u32 len, bool tail_clean)
-{
-	u32 cur_blk, end_blk, written = 0, fence_end = zx_spifc_fence_end();
-	u8 page_buf[SPINAND_PAGE_SIZE], verify_buf[SPINAND_PAGE_SIZE];
+static bool ubi_peb_is_clean_empty(u32 blk);
+static u32 zx_collect_concat_ubi_segs(u32 seg_offs[4], u32 seg_sizes[4]);
 
+static __maybe_unused u32 raw_ctx_done_blks(const struct zx_raw_flash_ctx *ctx)
+{
+	u32 d = 0, s;
+
+	for (s = 0; s < ctx->seg_idx && s < ctx->nsegs; s++)
+		d += ctx->seg_sizes[s] / SPINAND_BLK_SIZE;
+	if (ctx->seg_idx < ctx->nsegs) {
+		u32 sb = ctx->seg_offs[ctx->seg_idx] / SPINAND_BLK_SIZE;
+		if (ctx->cur_blk > sb)
+			d += min_t(u32, ctx->cur_blk, ctx->end_blk) - sb;
+	}
+	return min_t(u32, d, ctx->total_blks);
+}
+
+noinline int zx_nand_raw_ctx_init(struct zx_raw_flash_ctx *ctx, u32 part_off, u32 part_sz,
+			 const u8 *data, u32 len, bool tail_clean)
+{
+	if (!ctx)
+		return -EINVAL;
+	memset(ctx, 0, sizeof(*ctx));
+#if IS_ENABLED(CONFIG_ZWRT_PROBE_EDITION)
+	(void)part_off; (void)part_sz; (void)data; (void)len; (void)tail_clean;
+	return -EROFS;
+#else
+	u32 eff_end;
 	if ((part_off & (SPINAND_BLK_SIZE - 1)) || (part_sz & (SPINAND_BLK_SIZE - 1)))
 		return -EINVAL;
 	if (!zx_spifc_range_is_writable(part_off, part_sz))
 		return -EROFS;
-	(void)fence_end;
 	if (len > part_sz)
 		return -ENOSPC;
 
-	cur_blk = part_off / SPINAND_BLK_SIZE;
-	end_blk = ((part_off == ZWRT_DEF_KERN_OFF && part_sz == ZWRT_DEF_KERN_SIZE && len <= (ZWRT_BOOTMETA_OFF - ZWRT_DEF_KERN_OFF) && g_parts_custom) ? ZWRT_BOOTMETA_OFF : (part_off + part_sz)) / SPINAND_BLK_SIZE;
+	eff_end = (part_off == ZWRT_DEF_KERN_OFF && part_sz == ZWRT_DEF_KERN_SIZE &&
+		   len <= (ZWRT_BOOTMETA_OFF - ZWRT_DEF_KERN_OFF) && g_parts_custom) ?
+		  ZWRT_BOOTMETA_OFF : (part_off + part_sz);
 
-	while (written < len && cur_blk < end_blk) {
-		u32 p_idx, blk_bytes = min_t(u32, len - written, SPINAND_BLK_SIZE);
-		bool blk_failed = false;
+	ctx->seg_offs[0]  = part_off;
+	ctx->seg_sizes[0] = eff_end - part_off;
+	ctx->nsegs        = 1;
+	ctx->seg_idx      = 0;
+	ctx->cur_blk      = part_off / SPINAND_BLK_SIZE;
+	ctx->end_blk      = eff_end / SPINAND_BLK_SIZE;
+	ctx->data         = data;
+	ctx->len          = len;
+	ctx->written      = 0;
+	ctx->tail_clean   = tail_clean;
+	ctx->total_blks   = ctx->end_blk - ctx->cur_blk;
+	return 0;
+#endif
+}
+
+int zx_nand_raw_part_ctx_init(struct zx_raw_flash_ctx *ctx, const char *part_name,
+			      const u8 *data, u32 len, bool tail_clean)
+{
+	u32 part_off, part_sz;
+
+	if (zwpt_get_part(part_name, &part_off, &part_sz))
+		return -ENOENT;
+	return zx_nand_raw_ctx_init(ctx, part_off, part_sz, data, len, tail_clean);
+}
+
+int zx_nand_raw_concat_ctx_init(struct zx_raw_flash_ctx *ctx, const u8 *data, u32 len)
+{
+	if (!ctx)
+		return -EINVAL;
+	memset(ctx, 0, sizeof(*ctx));
+#if IS_ENABLED(CONFIG_ZWRT_PROBE_EDITION)
+	(void)data; (void)len;
+	return -EROFS;
+#else
+	u32 s;
+	ctx->nsegs = zx_collect_concat_ubi_segs(ctx->seg_offs, ctx->seg_sizes);
+	if (!ctx->nsegs)
+		return -ENOENT;
+	for (s = 0; s < ctx->nsegs; s++) {
+		if (!zx_spifc_range_is_writable(ctx->seg_offs[s], ctx->seg_sizes[s]))
+			return -EROFS;
+		ctx->total_blks += ctx->seg_sizes[s] / SPINAND_BLK_SIZE;
+	}
+	if ((u64)len > (u64)ctx->total_blks * SPINAND_BLK_SIZE)
+		return -ENOSPC;
+	ctx->seg_idx          = 0;
+	ctx->cur_blk          = ctx->seg_offs[0] / SPINAND_BLK_SIZE;
+	ctx->end_blk          = (ctx->seg_offs[0] + ctx->seg_sizes[0]) / SPINAND_BLK_SIZE;
+	ctx->data             = data;
+	ctx->len              = len;
+	ctx->tail_clean       = true;
+	ctx->clean_dirty_only = true;
+	return 0;
+#endif
+}
+
+noinline int zx_nand_raw_ctx_step(struct zx_raw_flash_ctx *ctx)
+{
+#if IS_ENABLED(CONFIG_ZWRT_PROBE_EDITION)
+	(void)ctx;
+	return -EROFS;
+#else
+	u8 page_buf[SPINAND_PAGE_SIZE], verify_buf[SPINAND_PAGE_SIZE];
+	u32 scanned = 0, erased = 0;
+
+	if (!ctx)
+		return -EINVAL;
+
+	while (ctx->seg_idx < ctx->nsegs) {
+		if (ctx->cur_blk >= ctx->end_blk) {
+			ctx->seg_idx++;
+			if (ctx->seg_idx < ctx->nsegs) {
+				ctx->cur_blk = ctx->seg_offs[ctx->seg_idx] / SPINAND_BLK_SIZE;
+				ctx->end_blk = (ctx->seg_offs[ctx->seg_idx] +
+						ctx->seg_sizes[ctx->seg_idx]) / SPINAND_BLK_SIZE;
+			}
+			continue;
+		}
+
+		if (ctx->written < ctx->len) {
+			u32 p_idx, blk = ctx->cur_blk;
+			u32 blk_bytes = min_t(u32, ctx->len - ctx->written, SPINAND_BLK_SIZE);
+			bool blk_failed = false;
+
+			zx_wdt_pet_all();
+			if (zx_spifc_block_is_bad(blk)) {
+				ctx->cur_blk++;
+				ctx->done_blks = raw_ctx_done_blks(ctx);
+				if (++scanned >= 16U)
+					return 1;
+				continue;
+			}
+			if (zx_spifc_erase_block_raw(blk)) {
+				printf("zwrt_nand: runtime E_FAIL @ blk %u (0x%08x), marking bad & skipping\n",
+				       blk, blk * SPINAND_BLK_SIZE);
+				zx_spifc_mark_block_bad(blk);
+				ctx->cur_blk++;
+				ctx->done_blks = raw_ctx_done_blks(ctx);
+				return 1;
+			}
+			for (p_idx = 0; p_idx < SPINAND_PAGES_PER_BLK &&
+			     (p_idx * SPINAND_PAGE_SIZE) < blk_bytes; p_idx++) {
+				u32 off_in_blk = p_idx * SPINAND_PAGE_SIZE;
+				u32 chunk = min_t(u32, blk_bytes - off_in_blk, SPINAND_PAGE_SIZE);
+				u32 page = blk * SPINAND_PAGES_PER_BLK + p_idx;
+				u8 ecc = 0;
+
+				memset(page_buf, 0xff, sizeof(page_buf));
+				memcpy(page_buf, ctx->data + ctx->written + off_in_blk, chunk);
+				/* Preserve SPI-NAND on-die ECC NOP=1: never program erased all-0xFF pages! */
+				if ((!page_is_all_ff(page_buf) && zx_spifc_write_page_raw(page, page_buf)) ||
+				    zx_spifc_read_page_raw(page, verify_buf, 0, SPINAND_PAGE_SIZE, &ecc) ||
+				    ecc == 2 || memcmp(page_buf, verify_buf, SPINAND_PAGE_SIZE)) {
+					printf("zwrt_nand: runtime P_FAIL/verify @ blk %u, marking bad & retrying\n",
+					       blk);
+					zx_spifc_erase_block_raw(blk);
+					zx_spifc_mark_block_bad(blk);
+					blk_failed = true;
+					break;
+				}
+			}
+			if (!blk_failed)
+				ctx->written += blk_bytes;
+			ctx->cur_blk++;
+			ctx->done_blks = raw_ctx_done_blks(ctx);
+			if (ctx->written >= ctx->len && !ctx->tail_clean)
+				return 0;
+			return 1;
+		}
+
+		if (!ctx->tail_clean) {
+			ctx->done_blks = ctx->total_blks;
+			return 0;
+		}
 
 		zx_wdt_pet_all();
-		if (zx_spifc_block_is_bad(cur_blk)) {
-			cur_blk++;
-			continue;
-		}
-		if (zx_spifc_erase_block_raw(cur_blk)) {
-			printf("zwrt_nand: runtime E_FAIL @ blk %u (0x%08x), marking bad & skipping\n",
-			       cur_blk, cur_blk * SPINAND_BLK_SIZE);
-			zx_spifc_mark_block_bad(cur_blk++);
-			continue;
-		}
-		for (p_idx = 0; p_idx < SPINAND_PAGES_PER_BLK && (p_idx * SPINAND_PAGE_SIZE) < blk_bytes; p_idx++) {
-			u32 off_in_blk = p_idx * SPINAND_PAGE_SIZE;
-			u32 chunk = min_t(u32, blk_bytes - off_in_blk, SPINAND_PAGE_SIZE);
-			u32 page = cur_blk * SPINAND_PAGES_PER_BLK + p_idx;
-			u8 ecc = 0;
-
-			memset(page_buf, 0xff, sizeof(page_buf));
-			memcpy(page_buf, data + written + off_in_blk, chunk);
-			/* Preserve SPI-NAND on-die ECC NOP=1: never program erased all-0xFF pages! */
-			if ((!page_is_all_ff(page_buf) && zx_spifc_write_page_raw(page, page_buf)) ||
-			    zx_spifc_read_page_raw(page, verify_buf, 0, SPINAND_PAGE_SIZE, &ecc) ||
-			    ecc == 2 || memcmp(page_buf, verify_buf, SPINAND_PAGE_SIZE)) {
-				printf("zwrt_nand: runtime P_FAIL/verify @ blk %u, marking bad & retrying\n", cur_blk);
-				zx_spifc_erase_block_raw(cur_blk);
-				zx_spifc_mark_block_bad(cur_blk);
-				blk_failed = true;
-				break;
+		if (!zx_spifc_block_is_bad(ctx->cur_blk)) {
+			if (!ctx->clean_dirty_only) {
+				zx_spifc_erase_block_raw(ctx->cur_blk);
+				erased++;
+			} else if (!ubi_peb_is_clean_empty(ctx->cur_blk)) {
+				if (zx_spifc_erase_block_raw(ctx->cur_blk) == -EIO)
+					zx_spifc_mark_block_bad(ctx->cur_blk);
+				erased++;
 			}
 		}
-		if (!blk_failed)
-			written += blk_bytes;
-		cur_blk++;
+		ctx->cur_blk++;
+		scanned++;
+		ctx->done_blks = raw_ctx_done_blks(ctx);
+		if (erased >= (ctx->clean_dirty_only ? 2U : 4U) || scanned >= 16U)
+			return 1;
 	}
 
-	if (written < len)
-		return -ENOSPC;
+	ctx->done_blks = ctx->total_blks;
+	return (ctx->written >= ctx->len) ? 0 : -ENOSPC;
+#endif
+}
 
-	if (tail_clean) {
-		for (; cur_blk < end_blk; cur_blk++) {
-			zx_wdt_pet_all();
-			if (!zx_spifc_block_is_bad(cur_blk))
-				zx_spifc_erase_block_raw(cur_blk);
-		}
-	}
-	return 0;
+int zx_nand_flash_range(u32 part_off, u32 part_sz, const u8 *data, u32 len, bool tail_clean)
+{
+	struct zx_raw_flash_ctx ctx;
+	int ret;
+
+	ret = zx_nand_raw_ctx_init(&ctx, part_off, part_sz, data, len, tail_clean);
+	if (ret)
+		return ret;
+	while ((ret = zx_nand_raw_ctx_step(&ctx)) > 0)
+		;
+	return ret;
 }
 
 int zx_nand_flash_partition(const char *part_name, const u8 *data, u32 len, bool tail_clean)
@@ -1991,58 +2147,143 @@ static void ubi_init_empty_vtbl(struct ubi_vtbl_rec vtbl[UBI_VTBL_RECS])
 		vtbl[i].crc = cpu_to_be32(empty_crc);
 }
 
-int zx_nand_ubi_wrap_flash(const char *part_name, const struct ubi_vol_spec *vols, u32 nvols)
+static __maybe_unused u32 ubi_ctx_done_blks(const struct zx_ubi_wrap_ctx *ctx)
 {
-	u32 part_off, part_sz, cur_blk, end_blk, i;
-	u32 fence_end = zx_spifc_fence_end();
-	u32 vol_lebs[4] = { 0 };
-	u32 image_seq = 0x47373631U;
-	u64 sqnum = 0;
+	u32 d = 0, s;
 
-	if (!vols || !nvols || nvols > 4)
+	for (s = 0; s < ctx->seg_idx && s < ctx->nsegs; s++)
+		d += ctx->seg_sizes[s] / SPINAND_BLK_SIZE;
+	if (ctx->seg_idx < ctx->nsegs) {
+		u32 sb = ctx->seg_offs[ctx->seg_idx] / SPINAND_BLK_SIZE;
+		u32 eb = (ctx->seg_offs[ctx->seg_idx] + ctx->seg_sizes[ctx->seg_idx]) / SPINAND_BLK_SIZE;
+
+		if (ctx->cur_blk > sb)
+			d += min_t(u32, ctx->cur_blk, eb) - sb;
+	}
+	return min_t(u32, d, ctx->total_blks);
+}
+
+static __maybe_unused int write_ubi_peb_concat(u32 *seg_idx_io, u32 *cur_blk_io,
+				const u32 seg_offs[4], const u32 seg_sizes[4], u32 nsegs,
+				u32 image_seq, u64 *sqnum_io,
+				u32 vol_id, u32 lnum, u8 vol_type, u8 compat,
+				const u8 *payload, u32 payload_len, u32 used_ebs);
+
+noinline int zx_nand_ubi_wrap_ctx_init(struct zx_ubi_wrap_ctx *ctx, const char *part_name,
+			      const struct ubi_vol_spec *vols, u32 nvols, bool is_concat)
+{
+	if (!ctx || !vols || !nvols || nvols > 4)
 		return -EINVAL;
-	if (zwpt_get_part(part_name, &part_off, &part_sz))
-		return -ENOENT;
-	if (!zx_spifc_range_is_writable(part_off, part_sz))
-		return -EROFS;
-	(void)fence_end;
-
-	ubi_init_empty_vtbl(g_ubi_vtbl);
-
-	for (i = 0; i < nvols; i++) {
-		u32 nlen = min_t(u32, strlen(vols[i].name), 127);
-		u32 lebs = vols[i].data_len ? ((vols[i].data_len + UBI_LEB_SIZE - 1) / UBI_LEB_SIZE) : 1;
-		vol_lebs[i] = lebs;
-		memset(&g_ubi_vtbl[i], 0, sizeof(g_ubi_vtbl[i]));
-		g_ubi_vtbl[i].reserved_pebs = cpu_to_be32(lebs);
-		g_ubi_vtbl[i].alignment     = cpu_to_be32(1);
-		g_ubi_vtbl[i].vol_type      = vols[i].vol_type ? vols[i].vol_type : 1;
-		g_ubi_vtbl[i].name_len      = cpu_to_be16(nlen);
-		memcpy(g_ubi_vtbl[i].name, vols[i].name, nlen);
-		g_ubi_vtbl[i].flags         = vols[i].autoresize ? 1 : 0;
-		g_ubi_vtbl[i].crc           = cpu_to_be32(ubi_raw_crc32(&g_ubi_vtbl[i], sizeof(g_ubi_vtbl[i]) - 4));
+	memset(ctx, 0, sizeof(*ctx));
+#if IS_ENABLED(CONFIG_ZWRT_PROBE_EDITION)
+	(void)part_name; (void)is_concat;
+	return -EROFS;
+#else
+	u32 i, s;
+	if (is_concat) {
+		ctx->nsegs = zx_collect_concat_ubi_segs(ctx->seg_offs, ctx->seg_sizes);
+		if (!ctx->nsegs)
+			return -ENOENT;
+	} else {
+		if (!part_name || zwpt_get_part(part_name, &ctx->seg_offs[0], &ctx->seg_sizes[0]))
+			return -ENOENT;
+		ctx->nsegs = 1;
 	}
 
-	cur_blk = part_off / SPINAND_BLK_SIZE;
-	end_blk = (part_off + part_sz) / SPINAND_BLK_SIZE;
+	for (s = 0; s < ctx->nsegs; s++) {
+		if (!zx_spifc_range_is_writable(ctx->seg_offs[s], ctx->seg_sizes[s]))
+			return -EROFS;
+		ctx->total_blks += ctx->seg_sizes[s] / SPINAND_BLK_SIZE;
+	}
 
-	if (write_ubi_peb(&cur_blk, end_blk, image_seq, &sqnum, UBI_LAYOUT_VOLID, 0, 1, 5,
-			  (const u8 *)g_ubi_vtbl, sizeof(g_ubi_vtbl), 2) ||
-	    write_ubi_peb(&cur_blk, end_blk, image_seq, &sqnum, UBI_LAYOUT_VOLID, 1, 1, 5,
-			  (const u8 *)g_ubi_vtbl, sizeof(g_ubi_vtbl), 2))
-		return -EIO;
+	ubi_init_empty_vtbl(g_ubi_vtbl);
+	{
+		u32 need_pebs = 2U;
 
-	for (i = 0; i < nvols; i++) {
-		u32 leb;
-		if (!vols[i].data || !vols[i].data_len)
-			continue;
-		for (leb = 0; leb < vol_lebs[i]; leb++) {
+		for (i = 0; i < nvols; i++) {
+			u32 nlen = min_t(u32, strlen(vols[i].name), 127);
+			u32 lebs = vols[i].data_len ? ((vols[i].data_len + UBI_LEB_SIZE - 1) / UBI_LEB_SIZE) : 1;
+
+			need_pebs += lebs;
+			ctx->vols[i]     = vols[i];
+			ctx->vol_lebs[i] = lebs;
+			memset(&g_ubi_vtbl[i], 0, sizeof(g_ubi_vtbl[i]));
+			g_ubi_vtbl[i].reserved_pebs = cpu_to_be32(lebs);
+			g_ubi_vtbl[i].alignment     = cpu_to_be32(1);
+			g_ubi_vtbl[i].vol_type      = vols[i].vol_type ? vols[i].vol_type : 1;
+			g_ubi_vtbl[i].name_len      = cpu_to_be16(nlen);
+			memcpy(g_ubi_vtbl[i].name, vols[i].name, nlen);
+			g_ubi_vtbl[i].flags         = vols[i].autoresize ? 1 : 0;
+			g_ubi_vtbl[i].crc           = cpu_to_be32(ubi_raw_crc32(&g_ubi_vtbl[i], sizeof(g_ubi_vtbl[i]) - 4));
+		}
+		if (need_pebs > ctx->total_blks)
+			return -ENOSPC;
+	}
+
+	ctx->nvols     = nvols;
+	ctx->seg_idx   = 0;
+	ctx->cur_blk   = ctx->seg_offs[0] / SPINAND_BLK_SIZE;
+	ctx->image_seq = 0x47373631U;
+	ctx->sqnum     = 0;
+	ctx->phase     = 0;
+	return 0;
+#endif
+}
+
+noinline int zx_nand_ubi_wrap_ctx_step(struct zx_ubi_wrap_ctx *ctx)
+{
+#if IS_ENABLED(CONFIG_ZWRT_PROBE_EDITION)
+	(void)ctx;
+	return -EROFS;
+#else
+	if (!ctx)
+		return -EINVAL;
+
+	if (ctx->phase == 0) {
+		if (write_ubi_peb_concat(&ctx->seg_idx, &ctx->cur_blk,
+					 ctx->seg_offs, ctx->seg_sizes, ctx->nsegs,
+					 ctx->image_seq, &ctx->sqnum,
+					 UBI_LAYOUT_VOLID, ctx->vtbl_idx, 1, 5,
+					 (const u8 *)g_ubi_vtbl, sizeof(g_ubi_vtbl), 2))
+			return -EIO;
+		ctx->vtbl_idx++;
+		if (ctx->vtbl_idx >= 2U)
+			ctx->phase = 1;
+		ctx->done_blks = ubi_ctx_done_blks(ctx);
+		return 1;
+	}
+
+	if (ctx->phase == 1) {
+		while (ctx->vol_idx < ctx->nvols &&
+		       (!ctx->vols[ctx->vol_idx].data || !ctx->vols[ctx->vol_idx].data_len))
+			ctx->vol_idx++;
+
+		if (ctx->vol_idx >= ctx->nvols) {
+			ctx->phase = 2;
+			ctx->done_blks = ubi_ctx_done_blks(ctx);
+			return 1;
+		}
+
+		{
+			u32 vi = ctx->vol_idx;
+			u32 leb = ctx->leb_idx;
 			u32 off = leb * UBI_LEB_SIZE;
-			u32 chunk = min_t(u32, vols[i].data_len - off, UBI_LEB_SIZE);
-			if (write_ubi_peb(&cur_blk, end_blk, image_seq, &sqnum, i, leb,
-					  vols[i].vol_type ? vols[i].vol_type : 1, 0,
-					  vols[i].data + off, chunk, vol_lebs[i]))
+			u32 chunk = min_t(u32, ctx->vols[vi].data_len - off, UBI_LEB_SIZE);
+			u8 vtype = ctx->vols[vi].vol_type ? ctx->vols[vi].vol_type : 1;
+
+			if (write_ubi_peb_concat(&ctx->seg_idx, &ctx->cur_blk,
+						 ctx->seg_offs, ctx->seg_sizes, ctx->nsegs,
+						 ctx->image_seq, &ctx->sqnum,
+						 vi, leb, vtype, 0,
+						 ctx->vols[vi].data + off, chunk, ctx->vol_lebs[vi]))
 				return -EIO;
+			ctx->leb_idx++;
+			if (ctx->leb_idx >= ctx->vol_lebs[vi]) {
+				ctx->leb_idx = 0;
+				ctx->vol_idx++;
+			}
+			ctx->done_blks = ubi_ctx_done_blks(ctx);
+			return 1;
 		}
 	}
 
@@ -2051,16 +2292,51 @@ int zx_nand_ubi_wrap_flash(const char *part_name, const struct ubi_vol_spec *vol
 	 * Keep already-erased 0xFF PEBs untouched (preserving wear history & NOP=1),
 	 * and erase only dirty PEBs to clean 0xFF so Linux UBI assigns mean_ec.
 	 */
-	for (; cur_blk < end_blk; cur_blk++) {
-		if ((cur_blk & 7U) == 0)
+	{
+		u32 scanned = 0, erased = 0;
+
+		while (ctx->seg_idx < ctx->nsegs && scanned < 16U && erased < 2U) {
+			u32 sb = ctx->seg_offs[ctx->seg_idx] / SPINAND_BLK_SIZE;
+			u32 eb = (ctx->seg_offs[ctx->seg_idx] + ctx->seg_sizes[ctx->seg_idx]) / SPINAND_BLK_SIZE;
+
+			if (ctx->cur_blk < sb)
+				ctx->cur_blk = sb;
+			if (ctx->cur_blk >= eb) {
+				ctx->seg_idx++;
+				if (ctx->seg_idx < ctx->nsegs)
+					ctx->cur_blk = ctx->seg_offs[ctx->seg_idx] / SPINAND_BLK_SIZE;
+				continue;
+			}
 			zx_wdt_pet_all();
-		if (zx_spifc_block_is_bad(cur_blk))
-			continue;
-		if (!ubi_peb_is_clean_empty(cur_blk) &&
-		    zx_spifc_erase_block_raw(cur_blk) == -EIO)
-			zx_spifc_mark_block_bad(cur_blk);
+			if (!zx_spifc_block_is_bad(ctx->cur_blk) &&
+			    !ubi_peb_is_clean_empty(ctx->cur_blk)) {
+				if (zx_spifc_erase_block_raw(ctx->cur_blk) == -EIO)
+					zx_spifc_mark_block_bad(ctx->cur_blk);
+				erased++;
+			}
+			ctx->cur_blk++;
+			scanned++;
+		}
+		ctx->done_blks = ubi_ctx_done_blks(ctx);
+		if (ctx->seg_idx < ctx->nsegs)
+			return 1;
+		ctx->done_blks = ctx->total_blks;
+		return 0;
 	}
-	return 0;
+#endif
+}
+
+int zx_nand_ubi_wrap_flash(const char *part_name, const struct ubi_vol_spec *vols, u32 nvols)
+{
+	struct zx_ubi_wrap_ctx ctx;
+	int ret;
+
+	ret = zx_nand_ubi_wrap_ctx_init(&ctx, part_name, vols, nvols, false);
+	if (ret)
+		return ret;
+	while ((ret = zx_nand_ubi_wrap_ctx_step(&ctx)) > 0)
+		;
+	return ret;
 }
 
 /* --- Multi-segment mtd-concat UBI & raw image helpers (ubiconcat0..2 / ubi-part0..1) --- */
@@ -2091,7 +2367,7 @@ bool zx_nand_has_concat_ubi(void)
 	return zx_collect_concat_ubi_segs(offs, szs) > 0U;
 }
 
-static int write_ubi_peb_concat(u32 *seg_idx_io, u32 *cur_blk_io,
+static __maybe_unused int write_ubi_peb_concat(u32 *seg_idx_io, u32 *cur_blk_io,
 				const u32 seg_offs[4], const u32 seg_sizes[4], u32 nsegs,
 				u32 image_seq, u64 *sqnum_io,
 				u32 vol_id, u32 lnum, u8 vol_type, u8 compat,
@@ -2114,115 +2390,28 @@ static int write_ubi_peb_concat(u32 *seg_idx_io, u32 *cur_blk_io,
 
 int zx_nand_ubi_wrap_flash_concat(const struct ubi_vol_spec *vols, u32 nvols)
 {
-	u32 seg_offs[4], seg_sizes[4];
-	u32 nsegs, s, cur_blk, i;
-	u32 vol_lebs[4] = { 0 };
-	u32 image_seq = 0x47373631U;
-	u64 sqnum = 0;
+	struct zx_ubi_wrap_ctx ctx;
+	int ret;
 
-	if (!vols || !nvols || nvols > 4)
-		return -EINVAL;
-	nsegs = zx_collect_concat_ubi_segs(seg_offs, seg_sizes);
-	if (!nsegs)
-		return -ENOENT;
-	for (s = 0; s < nsegs; s++) {
-		if (!zx_spifc_range_is_writable(seg_offs[s], seg_sizes[s]))
-			return -EROFS;
-	}
-
-	ubi_init_empty_vtbl(g_ubi_vtbl);
-	for (i = 0; i < nvols; i++) {
-		u32 nlen = min_t(u32, strlen(vols[i].name), 127);
-		u32 lebs = vols[i].data_len ? ((vols[i].data_len + UBI_LEB_SIZE - 1) / UBI_LEB_SIZE) : 1;
-
-		vol_lebs[i] = lebs;
-		memset(&g_ubi_vtbl[i], 0, sizeof(g_ubi_vtbl[i]));
-		g_ubi_vtbl[i].reserved_pebs = cpu_to_be32(lebs);
-		g_ubi_vtbl[i].alignment     = cpu_to_be32(1);
-		g_ubi_vtbl[i].vol_type      = vols[i].vol_type ? vols[i].vol_type : 1;
-		g_ubi_vtbl[i].name_len      = cpu_to_be16(nlen);
-		memcpy(g_ubi_vtbl[i].name, vols[i].name, nlen);
-		g_ubi_vtbl[i].flags         = vols[i].autoresize ? 1 : 0;
-		g_ubi_vtbl[i].crc           = cpu_to_be32(ubi_raw_crc32(&g_ubi_vtbl[i], sizeof(g_ubi_vtbl[i]) - 4));
-	}
-
-	s = 0;
-	cur_blk = seg_offs[0] / SPINAND_BLK_SIZE;
-	if (write_ubi_peb_concat(&s, &cur_blk, seg_offs, seg_sizes, nsegs, image_seq, &sqnum,
-				 UBI_LAYOUT_VOLID, 0, 1, 5, (const u8 *)g_ubi_vtbl, sizeof(g_ubi_vtbl), 2) ||
-	    write_ubi_peb_concat(&s, &cur_blk, seg_offs, seg_sizes, nsegs, image_seq, &sqnum,
-				 UBI_LAYOUT_VOLID, 1, 1, 5, (const u8 *)g_ubi_vtbl, sizeof(g_ubi_vtbl), 2))
-		return -EIO;
-
-	for (i = 0; i < nvols; i++) {
-		u32 leb;
-
-		if (!vols[i].data || !vols[i].data_len)
-			continue;
-		for (leb = 0; leb < vol_lebs[i]; leb++) {
-			u32 off = leb * UBI_LEB_SIZE;
-			u32 chunk = min_t(u32, vols[i].data_len - off, UBI_LEB_SIZE);
-
-			if (write_ubi_peb_concat(&s, &cur_blk, seg_offs, seg_sizes, nsegs, image_seq, &sqnum,
-						 i, leb, vols[i].vol_type ? vols[i].vol_type : 1, 0,
-						 vols[i].data + off, chunk, vol_lebs[i]))
-				return -EIO;
-		}
-	}
-
-	for (; s < nsegs; s++) {
-		u32 end_blk = (seg_offs[s] + seg_sizes[s]) / SPINAND_BLK_SIZE;
-
-		if (cur_blk < seg_offs[s] / SPINAND_BLK_SIZE)
-			cur_blk = seg_offs[s] / SPINAND_BLK_SIZE;
-		for (; cur_blk < end_blk; cur_blk++) {
-			if ((cur_blk & 7U) == 0)
-				zx_wdt_pet_all();
-			if (zx_spifc_block_is_bad(cur_blk))
-				continue;
-			if (!ubi_peb_is_clean_empty(cur_blk) &&
-			    zx_spifc_erase_block_raw(cur_blk) == -EIO)
-				zx_spifc_mark_block_bad(cur_blk);
-		}
-	}
-	return 0;
+	ret = zx_nand_ubi_wrap_ctx_init(&ctx, NULL, vols, nvols, true);
+	if (ret)
+		return ret;
+	while ((ret = zx_nand_ubi_wrap_ctx_step(&ctx)) > 0)
+		;
+	return ret;
 }
 
 int zx_nand_flash_concat_raw(const u8 *data, u32 len)
 {
-	u32 seg_offs[4], seg_sizes[4];
-	u32 nsegs, s, cur_blk, written = 0;
+	struct zx_raw_flash_ctx ctx;
+	int ret;
 
-	nsegs = zx_collect_concat_ubi_segs(seg_offs, seg_sizes);
-	if (!nsegs)
-		return -ENOENT;
-	for (s = 0; s < nsegs; s++) {
-		if (!zx_spifc_range_is_writable(seg_offs[s], seg_sizes[s]))
-			return -EROFS;
-	}
-
-	for (s = 0; s < nsegs; s++) {
-		u32 start_blk = seg_offs[s] / SPINAND_BLK_SIZE;
-		u32 end_blk   = (seg_offs[s] + seg_sizes[s]) / SPINAND_BLK_SIZE;
-
-		for (cur_blk = start_blk; cur_blk < end_blk; cur_blk++) {
-			zx_wdt_pet_all();
-			if (zx_spifc_block_is_bad(cur_blk))
-				continue;
-			if (written < len) {
-				u32 chunk = min_t(u32, len - written, SPINAND_BLK_SIZE);
-
-				if (zx_nand_flash_range(cur_blk * SPINAND_BLK_SIZE, SPINAND_BLK_SIZE,
-							data + written, chunk, false))
-					continue;
-				written += chunk;
-			} else if (!ubi_peb_is_clean_empty(cur_blk)) {
-				if (zx_spifc_erase_block_raw(cur_blk) == -EIO)
-					zx_spifc_mark_block_bad(cur_blk);
-			}
-		}
-	}
-	return (written >= len) ? 0 : -ENOSPC;
+	ret = zx_nand_raw_concat_ctx_init(&ctx, data, len);
+	if (ret)
+		return ret;
+	while ((ret = zx_nand_raw_ctx_step(&ctx)) > 0)
+		;
+	return ret;
 }
 
 int zx_nand_wipe_concat_volume(const char *vol_name)

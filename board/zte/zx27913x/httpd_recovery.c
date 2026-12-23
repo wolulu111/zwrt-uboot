@@ -112,7 +112,7 @@ struct tcp_slot {
 	u32    body_rcvd;
 	char   post_body[TCP_POST_BODY_MAX + 1];
 	char   boundary[80];
-	char   up_filename[64];
+	char   up_filename[128];
 
 	/* Telnet RFC 854 state & line buffer */
 	u8     tel_iac_state; /* 0=norm, 1=IAC, 2=cmd, 3=SB, 4=SB_IAC */
@@ -136,7 +136,7 @@ struct tcp_slot {
 
 struct upload_summary {
 	bool valid;
-	char name[64];
+	char name[128];
 	u32  size;
 	char format[24];
 	char desc[80];
@@ -179,6 +179,68 @@ static u32                     g_ip_id_seq = 0x5a170000U;
 static u32                     g_stat_http, g_stat_arp, g_stat_icmp, g_stat_dhcp;
 static u32                     g_stat_dns, g_stat_net_abort, g_stat_telnet;
 static bool                    g_upload_active;
+
+enum flash_stage_op {
+	FJ_OP_NONE = 0,
+	FJ_OP_RAW_PART,
+	FJ_OP_RAW_RANGE,
+	FJ_OP_RAW_CONCAT,
+	FJ_OP_UBI_WRAP,
+	FJ_OP_UBI_VOL_KERN,
+	FJ_OP_WIPE_OVERLAY,
+};
+
+struct flash_stage_desc {
+	enum flash_stage_op op;
+	char                label[20];
+	char                part_name[24];
+	u32                 part_off;
+	u32                 part_sz;
+	const u8           *data;
+	u32                 len;
+	bool                tail_clean;
+	bool                is_concat;
+	struct ubi_vol_spec vols[3];
+	u32                 nvols;
+	u32                 vol_id;
+	u32                 est_blks;
+	bool                has_ubi;
+	bool                has_concat;
+};
+
+struct flash_job_state {
+	bool                    active;
+	bool                    has_result;
+	bool                    ok;
+	u32                     job_id;
+	char                    mode[24];
+	char                    target[32];
+	char                    desc[80];
+	char                    sha256[65];
+	u32                     kern_len;
+	u32                     root_len;
+	u32                     written;
+	u32                     erase_off;
+	u32                     erase_len;
+	bool                    reset_data;
+	bool                    is_erase;
+	u8                      stage_idx;
+	u8                      stage_cnt;
+	struct flash_stage_desc stages[3];
+	union {
+		struct zx_raw_flash_ctx raw;
+		struct zx_ubi_wrap_ctx  ubi;
+	} ctx;
+	u32                     stage_base_blks;
+	u32                     done_blks;
+	u32                     total_blks;
+	int                     err;
+	char                    err_msg[40];
+	ulong                   start_ms;
+	ulong                   elapsed_ms;
+};
+
+static struct flash_job_state  g_flash_job;
 
 extern bool g_zwrt_quiet_uart;
 
@@ -1097,89 +1159,339 @@ static noinline void finalize_upload_slot(struct tcp_slot *s)
 		 g_up.kern_len, g_up.root_len);
 }
 
+#if !IS_ENABLED(CONFIG_ZWRT_PROBE_EDITION)
+static bool httpd_has_nand_stream(void)
+{
+	int i;
+
+	for (i = 0; i < TCP_MAX_SLOTS; i++) {
+		if (g_slots[i].state != TCP_CLOSED && g_slots[i].is_nand_stream)
+			return true;
+	}
+	return false;
+}
+
+static bool httpd_flash_busy_reject(struct tcp_slot *s)
+{
+	if (g_flash_job.active || g_upload_active || httpd_has_nand_stream()) {
+		http_queue_json(s, "409 Conflict",
+				"{\"ok\":false,\"error\":\"flash_busy\",\"busy\":true}\n");
+		return true;
+	}
+	return false;
+}
+
+static noinline int flash_stage_init_ctx(struct flash_stage_desc *st,
+					 struct zx_raw_flash_ctx *rc,
+					 struct zx_ubi_wrap_ctx *uc,
+					 u32 *blks_out)
+{
+	int ret = 0;
+	u32 blks = 1U;
+
+	switch (st->op) {
+	case FJ_OP_RAW_PART:
+		ret = zx_nand_raw_part_ctx_init(rc, st->part_name, st->data, st->len, st->tail_clean);
+		blks = rc->total_blks;
+		break;
+	case FJ_OP_RAW_RANGE:
+		ret = zx_nand_raw_ctx_init(rc, st->part_off, st->part_sz, st->data, st->len, st->tail_clean);
+		blks = rc->total_blks;
+		break;
+	case FJ_OP_RAW_CONCAT:
+		ret = zx_nand_raw_concat_ctx_init(rc, st->data, st->len);
+		blks = rc->total_blks;
+		break;
+	case FJ_OP_UBI_WRAP:
+		ret = zx_nand_ubi_wrap_ctx_init(uc, st->is_concat ? NULL : st->part_name,
+						st->vols, st->nvols, st->is_concat);
+		blks = uc->total_blks;
+		break;
+	case FJ_OP_UBI_VOL_KERN:
+		blks = (st->len + SPINAND_BLK_SIZE - 1U) / SPINAND_BLK_SIZE;
+		if (!blks)
+			blks = 1U;
+		break;
+	case FJ_OP_WIPE_OVERLAY:
+		break;
+	default:
+		return -EINVAL;
+	}
+	if (!ret && blks_out)
+		*blks_out = blks;
+	return ret;
+}
+
+static noinline int flash_job_prevalidate_and_start(void)
+{
+	u8 i;
+	u32 total = 0;
+	int ret;
+
+	if (!g_flash_job.stage_cnt)
+		return -EINVAL;
+
+	/* Validate every stage's partition/fence/size BEFORE erasing block 0 */
+	for (i = 0; i < g_flash_job.stage_cnt; i++) {
+		struct zx_raw_flash_ctx r_probe;
+		struct zx_ubi_wrap_ctx u_probe;
+		u32 blks = 1U;
+
+		ret = flash_stage_init_ctx(&g_flash_job.stages[i], &r_probe, &u_probe, &blks);
+		if (ret)
+			return ret;
+		g_flash_job.stages[i].est_blks = blks;
+		total += blks;
+	}
+
+	g_flash_job.stage_idx       = 0;
+	g_flash_job.stage_base_blks = 0;
+	g_flash_job.done_blks       = 0;
+	g_flash_job.total_blks      = total ? total : 1U;
+	g_flash_job.err             = 0;
+	g_flash_job.err_msg[0]      = '\0';
+	g_flash_job.start_ms        = get_timer(0);
+	g_flash_job.elapsed_ms      = 0;
+
+	ret = flash_stage_init_ctx(&g_flash_job.stages[0],
+				   &g_flash_job.ctx.raw, &g_flash_job.ctx.ubi, NULL);
+	if (ret)
+		return ret;
+
+	g_flash_job.job_id++;
+	g_flash_job.has_result = false;
+	g_flash_job.ok         = false;
+	g_flash_job.active     = true;
+	return 0;
+}
+
+static noinline void flash_job_finish(bool ok, int err, const char *errmsg)
+{
+	g_flash_job.active     = false;
+	g_flash_job.has_result = true;
+	g_flash_job.ok         = ok;
+	g_flash_job.err        = err;
+	g_flash_job.elapsed_ms = get_timer(g_flash_job.start_ms);
+	strlcpy(g_flash_job.err_msg, errmsg ? errmsg : "", sizeof(g_flash_job.err_msg));
+	if (ok) {
+		g_flash_job.done_blks = g_flash_job.total_blks;
+		oplog_add("FLASH", "done %s:%s (%lu ms)",
+			  g_flash_job.mode, g_flash_job.target, g_flash_job.elapsed_ms);
+		printf("\nhttpd: flash done (%s:%s, %lu ms)\n" BOARD_PROMPT,
+		       g_flash_job.mode, g_flash_job.target, g_flash_job.elapsed_ms);
+	} else {
+		oplog_add("FLASH", "FAIL %s:%s (err=%d)",
+			  g_flash_job.mode, g_flash_job.target, err);
+		printf("\nhttpd: flash FAIL (%s:%s, err=%d)\n" BOARD_PROMPT,
+		       g_flash_job.mode, g_flash_job.target, err);
+	}
+}
+
+static noinline void flash_job_tick(void)
+{
+	struct flash_stage_desc *st;
+	int rc;
+
+	if (!g_flash_job.active)
+		return;
+	st = &g_flash_job.stages[g_flash_job.stage_idx];
+
+	switch (st->op) {
+	case FJ_OP_RAW_PART:
+	case FJ_OP_RAW_RANGE:
+	case FJ_OP_RAW_CONCAT:
+		rc = zx_nand_raw_ctx_step(&g_flash_job.ctx.raw);
+		g_flash_job.done_blks = min_t(u32, g_flash_job.total_blks,
+					      g_flash_job.stage_base_blks +
+					      g_flash_job.ctx.raw.done_blks);
+		break;
+	case FJ_OP_UBI_WRAP:
+		rc = zx_nand_ubi_wrap_ctx_step(&g_flash_job.ctx.ubi);
+		g_flash_job.done_blks = min_t(u32, g_flash_job.total_blks,
+					      g_flash_job.stage_base_blks +
+					      g_flash_job.ctx.ubi.done_blks);
+		break;
+	case FJ_OP_UBI_VOL_KERN:
+		rc = zx_ubi_write_volume(st->part_name, st->vol_id, st->data, st->len);
+		if (!rc)
+			g_flash_job.done_blks = min_t(u32, g_flash_job.total_blks,
+						      g_flash_job.stage_base_blks + st->est_blks);
+		break;
+	case FJ_OP_WIPE_OVERLAY:
+		if (st->has_ubi)
+			(void)zx_ubi_edit_volume("ubi", "wipe", -1, "rootfs_data", 0, 0, false, NULL);
+		else if (st->has_concat)
+			(void)zx_nand_wipe_concat_volume("rootfs_data");
+		else if (zx_ubi_edit_volume("rootfs_data", "wipe", -1, "rootfs_data", 0, 0, false, NULL))
+			(void)zx_nand_erase_partition("rootfs_data");
+		rc = 0;
+		g_flash_job.done_blks = min_t(u32, g_flash_job.total_blks,
+					      g_flash_job.stage_base_blks + st->est_blks);
+		break;
+	default:
+		rc = -EINVAL;
+		break;
+	}
+
+	g_flash_job.elapsed_ms = get_timer(g_flash_job.start_ms);
+	if (rc > 0)
+		return;
+	if (rc < 0) {
+		flash_job_finish(false, rc, "flash_io_failed");
+		return;
+	}
+
+	g_flash_job.stage_base_blks += st->est_blks;
+	g_flash_job.stage_idx++;
+	if (g_flash_job.stage_idx >= g_flash_job.stage_cnt) {
+		flash_job_finish(true, 0, "");
+		return;
+	}
+	rc = flash_stage_init_ctx(&g_flash_job.stages[g_flash_job.stage_idx],
+				  &g_flash_job.ctx.raw, &g_flash_job.ctx.ubi, NULL);
+	if (rc)
+		flash_job_finish(false, rc, "stage_init_failed");
+}
+
+static noinline int flash_job_run_sync(void)
+{
+	while (g_flash_job.active)
+		flash_job_tick();
+	return g_flash_job.ok ? 0 : (g_flash_job.err ? g_flash_job.err : -EIO);
+}
+
+static noinline int flash_job_start_combo(bool reset_overlay)
+{
+	const u8 *base = (const u8 *)ZWRT_UPLOAD_BUF_ADDR;
+	u32 k_off, k_sz, u_off, u_sz, kvol_id = 0;
+	bool has_raw_kern = (zwpt_get_part("kernel", &k_off, &k_sz) == 0);
+	bool has_ubi      = (zwpt_get_part("ubi", &u_off, &u_sz) == 0);
+	bool has_concat   = (!has_ubi && zx_nand_has_concat_ubi());
+	bool overlay_rebuilt = false;
+	struct flash_stage_desc *st;
+	u32 prev_id = g_flash_job.job_id;
+
+	if (!g_up.valid)
+		return -EINVAL;
+
+	memset(&g_flash_job, 0, sizeof(g_flash_job));
+	g_flash_job.job_id     = prev_id;
+	g_flash_job.kern_len   = g_up.kern_len;
+	g_flash_job.root_len   = g_up.root_len;
+	g_flash_job.reset_data = reset_overlay;
+	strlcpy(g_flash_job.mode, g_up.format, sizeof(g_flash_job.mode));
+	strlcpy(g_flash_job.target, "combo", sizeof(g_flash_job.target));
+	strlcpy(g_flash_job.desc, g_up.desc, sizeof(g_flash_job.desc));
+	strlcpy(g_flash_job.sha256, g_up.sha256_hex, sizeof(g_flash_job.sha256));
+
+	if (!has_raw_kern && has_ubi && g_up.kern_len && g_up.root_len && g_up.root_is_hsqs) {
+		st = &g_flash_job.stages[g_flash_job.stage_cnt++];
+		st->op = FJ_OP_UBI_WRAP;
+		strlcpy(st->label, "ubi(k+r)", sizeof(st->label));
+		strlcpy(st->part_name, "ubi", sizeof(st->part_name));
+		st->vols[0] = (struct ubi_vol_spec){ "kernel", base + g_up.kern_off, g_up.kern_len, 1, 0 };
+		st->vols[1] = (struct ubi_vol_spec){ "rootfs", base + g_up.root_off, g_up.root_len, 1, 0 };
+		st->vols[2] = (struct ubi_vol_spec){ "rootfs_data", NULL, 0, 1, 1 };
+		st->nvols = 3;
+		return flash_job_prevalidate_and_start();
+	}
+
+	if (g_up.kern_len) {
+		st = &g_flash_job.stages[g_flash_job.stage_cnt++];
+		if (has_raw_kern) {
+			st->op = FJ_OP_RAW_PART;
+			strlcpy(st->label, "kernel", sizeof(st->label));
+			strlcpy(st->part_name, "kernel", sizeof(st->part_name));
+			st->data = base + g_up.kern_off;
+			st->len = g_up.kern_len;
+			st->tail_clean = true;
+		} else if (has_ubi && !zx_ubi_find_volume_by_name("ubi", "kernel", &kvol_id)) {
+			st->op = FJ_OP_UBI_VOL_KERN;
+			strlcpy(st->label, "ubi:kernel", sizeof(st->label));
+			strlcpy(st->part_name, "ubi", sizeof(st->part_name));
+			st->data = base + g_up.kern_off;
+			st->len = g_up.kern_len;
+			st->vol_id = kvol_id;
+		} else {
+			return -ENOENT;
+		}
+	}
+
+	if (g_up.root_len) {
+		st = &g_flash_job.stages[g_flash_job.stage_cnt++];
+		if (has_ubi) {
+			if (g_up.root_is_hsqs) {
+				st->op = FJ_OP_UBI_WRAP;
+				strlcpy(st->label, "ubi:rootfs", sizeof(st->label));
+				strlcpy(st->part_name, "ubi", sizeof(st->part_name));
+				st->vols[0] = (struct ubi_vol_spec){ "rootfs", base + g_up.root_off, g_up.root_len, 1, 0 };
+				st->vols[1] = (struct ubi_vol_spec){ "rootfs_data", NULL, 0, 1, 1 };
+				st->nvols = 2;
+				overlay_rebuilt = true;
+			} else {
+				st->op = FJ_OP_RAW_PART;
+				strlcpy(st->label, "ubi", sizeof(st->label));
+				strlcpy(st->part_name, "ubi", sizeof(st->part_name));
+				st->data = base + g_up.root_off;
+				st->len = g_up.root_len;
+				st->tail_clean = true;
+			}
+		} else if (has_concat) {
+			if (g_up.root_is_hsqs) {
+				st->op = FJ_OP_UBI_WRAP;
+				strlcpy(st->label, "ubi:concat", sizeof(st->label));
+				st->is_concat = true;
+				st->vols[0] = (struct ubi_vol_spec){ "rootfs", base + g_up.root_off, g_up.root_len, 1, 0 };
+				st->vols[1] = (struct ubi_vol_spec){ "rootfs_data", NULL, 0, 1, 1 };
+				st->nvols = 2;
+				overlay_rebuilt = true;
+			} else {
+				st->op = FJ_OP_RAW_CONCAT;
+				strlcpy(st->label, "ubi:raw", sizeof(st->label));
+				st->data = base + g_up.root_off;
+				st->len = g_up.root_len;
+			}
+		} else {
+			if (g_up.root_is_hsqs) {
+				st->op = FJ_OP_UBI_WRAP;
+				strlcpy(st->label, "rootfs", sizeof(st->label));
+				strlcpy(st->part_name, "rootfs", sizeof(st->part_name));
+				st->vols[0] = (struct ubi_vol_spec){ "rootfs", base + g_up.root_off, g_up.root_len, 1, 0 };
+				st->nvols = 1;
+			} else {
+				st->op = FJ_OP_RAW_PART;
+				strlcpy(st->label, "rootfs", sizeof(st->label));
+				strlcpy(st->part_name, "rootfs", sizeof(st->part_name));
+				st->data = base + g_up.root_off;
+				st->len = g_up.root_len;
+				st->tail_clean = true;
+			}
+		}
+	}
+
+	if (reset_overlay && !overlay_rebuilt && g_flash_job.stage_cnt < 3) {
+		st = &g_flash_job.stages[g_flash_job.stage_cnt++];
+		st->op = FJ_OP_WIPE_OVERLAY;
+		strlcpy(st->label, "rootfs_data", sizeof(st->label));
+		st->has_ubi = has_ubi;
+		st->has_concat = has_concat;
+	}
+
+	return flash_job_prevalidate_and_start();
+}
+#endif
+
 int zwrt_httpd_flash_uploaded(bool reset_overlay)
 {
 #if IS_ENABLED(CONFIG_ZWRT_PROBE_EDITION)
 	(void)reset_overlay;
 	return -EROFS;
 #else
-	const u8 *base = (const u8 *)ZWRT_UPLOAD_BUF_ADDR;
-	u32 k_off, k_sz, u_off, u_sz, kvol_id = 0;
-	bool has_raw_kern = (zwpt_get_part("kernel", &k_off, &k_sz) == 0);
-	bool has_ubi      = (zwpt_get_part("ubi", &u_off, &u_sz) == 0);
-	bool has_concat   = (!has_ubi && zx_nand_has_concat_ubi());
-	int ret;
+	int ret = flash_job_start_combo(reset_overlay);
 
-	if (!g_up.valid)
-		return -EINVAL;
-
-	/* Single-UBI combo flash (no raw 'kernel' partition, both kernel + hsqs rootfs present) */
-	if (!has_raw_kern && has_ubi && g_up.kern_len && g_up.root_len && g_up.root_is_hsqs) {
-		struct ubi_vol_spec vols[3] = {
-			{ "kernel", base + g_up.kern_off, g_up.kern_len, 1, 0 },
-			{ "rootfs", base + g_up.root_off, g_up.root_len, 1, 0 },
-			{ "rootfs_data", NULL, 0, 1, 1 },
-		};
-		return zx_nand_ubi_wrap_flash("ubi", vols, 3);
-	}
-
-	if (g_up.kern_len) {
-		if (has_raw_kern) {
-			ret = zx_nand_flash_partition("kernel", base + g_up.kern_off, g_up.kern_len, true);
-		} else if (has_ubi && !zx_ubi_find_volume_by_name("ubi", "kernel", &kvol_id)) {
-			ret = zx_ubi_write_volume("ubi", kvol_id, base + g_up.kern_off, g_up.kern_len);
-		} else {
-			ret = -ENOENT;
-		}
-		if (ret)
-			return ret;
-	}
-
-	if (g_up.root_len) {
-		if (has_ubi) {
-			if (g_up.root_is_hsqs) {
-				struct ubi_vol_spec vols[2] = {
-					{ "rootfs", base + g_up.root_off, g_up.root_len, 1, 0 },
-					{ "rootfs_data", NULL, 0, 1, 1 },
-				};
-				return zx_nand_ubi_wrap_flash("ubi", vols, 2);
-			}
-			ret = zx_nand_flash_partition("ubi", base + g_up.root_off, g_up.root_len, true);
-			if (ret)
-				return ret;
-		} else if (has_concat) {
-			if (g_up.root_is_hsqs) {
-				struct ubi_vol_spec vols[2] = {
-					{ "rootfs", base + g_up.root_off, g_up.root_len, 1, 0 },
-					{ "rootfs_data", NULL, 0, 1, 1 },
-				};
-				return zx_nand_ubi_wrap_flash_concat(vols, 2);
-			}
-			ret = zx_nand_flash_concat_raw(base + g_up.root_off, g_up.root_len);
-			if (ret)
-				return ret;
-		} else {
-			/* Dual-UBI layout (e.g. ZX279132 Syzygy prod-single-104: dynamic ubi0:rootfs + ubi1:rootfs_data) */
-			if (g_up.root_is_hsqs) {
-				struct ubi_vol_spec v = { "rootfs", base + g_up.root_off, g_up.root_len, 1, 0 };
-				ret = zx_nand_ubi_wrap_flash("rootfs", &v, 1);
-			} else {
-				ret = zx_nand_flash_partition("rootfs", base + g_up.root_off, g_up.root_len, true);
-			}
-			if (ret)
-				return ret;
-		}
-	}
-	if (reset_overlay) {
-		/* Honor reset_overlay even on kernel-only FIT updates */
-		if (has_ubi)
-			(void)zx_ubi_edit_volume("ubi", "wipe", -1, "rootfs_data", 0, 0, false, NULL);
-		else if (has_concat)
-			(void)zx_nand_wipe_concat_volume("rootfs_data");
-		else if (zx_ubi_edit_volume("rootfs_data", "wipe", -1, "rootfs_data", 0, 0, false, NULL))
-			(void)zx_nand_erase_partition("rootfs_data");
-	}
-	return 0;
+	if (ret)
+		return ret;
+	return flash_job_run_sync();
 #endif
 }
 
@@ -1424,6 +1736,69 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 		return;
 	}
 
+	/* 1b. GET /flash-status (pure-RAM async flash progress, safe during active write) */
+	if (route_is(is_get, path, "/flash-status")) {
+		if (g_flash_job.active) {
+			const char *st_lbl = (g_flash_job.stage_idx < g_flash_job.stage_cnt) ?
+					     g_flash_job.stages[g_flash_job.stage_idx].label : "flash";
+			u32 pct = g_flash_job.total_blks ?
+				  min_t(u32, 99U, (u32)(((u64)g_flash_job.done_blks * 100U) /
+							g_flash_job.total_blks)) : 0U;
+			ulong ms = get_timer(g_flash_job.start_ms);
+
+			http_json_okf(s, "{\"ok\":true,\"active\":true,\"state\":\"running\","
+				      "\"job_id\":%u,\"mode\":\"%s\",\"target\":\"%s\","
+				      "\"stage\":\"%s\",\"done_blks\":%u,\"total_blks\":%u,"
+				      "\"pct\":%u,\"ms\":%lu}\n",
+				      g_flash_job.job_id, g_flash_job.mode, g_flash_job.target,
+				      st_lbl, g_flash_job.done_blks, g_flash_job.total_blks,
+				      pct, ms);
+			return;
+		}
+		if (!g_flash_job.has_result) {
+			http_queue_json(s, "200 OK", "{\"ok\":true,\"active\":false,\"state\":\"idle\"}\n");
+			return;
+		}
+		if (!g_flash_job.ok) {
+			const char *st_lbl = (g_flash_job.stage_idx < g_flash_job.stage_cnt) ?
+					     g_flash_job.stages[g_flash_job.stage_idx].label : "flash";
+			http_json_okf(s, "{\"ok\":false,\"active\":false,\"state\":\"error\","
+				      "\"job_id\":%u,\"mode\":\"%s\",\"target\":\"%s\","
+				      "\"stage\":\"%s\",\"err\":%d,\"error\":\"%s\",\"ms\":%lu}\n",
+				      g_flash_job.job_id, g_flash_job.mode, g_flash_job.target,
+				      st_lbl, g_flash_job.err,
+				      g_flash_job.err_msg[0] ? g_flash_job.err_msg : "flash_failed",
+				      g_flash_job.elapsed_ms);
+			return;
+		}
+		if (g_flash_job.is_erase) {
+			http_json_okf(s, "{\"ok\":true,\"active\":false,\"state\":\"done\","
+				      "\"job_id\":%u,\"target\":\"%s\",\"off\":\"0x%08x\","
+				      "\"len\":%u,\"ms\":%lu,\"pct\":100}\n",
+				      g_flash_job.job_id, g_flash_job.target,
+				      g_flash_job.erase_off, g_flash_job.erase_len,
+				      g_flash_job.elapsed_ms);
+		} else if (g_flash_job.kern_len || g_flash_job.root_len) {
+			http_json_okf(s, "{\"ok\":true,\"active\":false,\"state\":\"done\","
+				      "\"job_id\":%u,\"mode\":\"%s\",\"desc\":\"%s\","
+				      "\"reset_data\":%s,\"kernel_written\":%u,\"rootfs_written\":%u,"
+				      "\"total_ms\":%lu,\"ms\":%lu,\"sha256\":\"%s\",\"pct\":100}\n",
+				      g_flash_job.job_id, g_flash_job.mode, g_flash_job.desc,
+				      jb(g_flash_job.reset_data),
+				      g_flash_job.kern_len, g_flash_job.root_len,
+				      g_flash_job.elapsed_ms, g_flash_job.elapsed_ms,
+				      g_flash_job.sha256);
+		} else {
+			http_json_okf(s, "{\"ok\":true,\"active\":false,\"state\":\"done\","
+				      "\"job_id\":%u,\"target\":\"%s\",\"written\":%u,"
+				      "\"ms\":%lu,\"sha256\":\"%s\",\"pct\":100}\n",
+				      g_flash_job.job_id, g_flash_job.target,
+				      g_flash_job.written, g_flash_job.elapsed_ms,
+				      g_flash_job.sha256);
+		}
+		return;
+	}
+
 	/* 2. GET /status */
 	if (route_is(is_get, path, "/status")) {
 		struct zwbm_record bm;
@@ -1439,7 +1814,9 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 		if (ab_ms_s && *ab_ms_s)
 			abort_ms = min_t(u32, skip_ws_dectoul(ab_ms_s), 10000U);
 
-		zwbm_read(&bm);
+		memset(&bm, 0, sizeof(bm));
+		if (!g_flash_job.active)
+			zwbm_read(&bm);
 		zx279201_lan1_get_diag(&l1);
 		if (!l1.enabled) {
 			snprintf(l1_desc, sizeof(l1_desc), "disabled (lan2..4 direct 1G active)");
@@ -1461,13 +1838,13 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 		} else {
 			snprintf(l1_desc, sizeof(l1_desc), "standby (lan2..4 direct 1G active)");
 		}
-		if (!zwrt_load_flash_kernel_info(&k_off, &fit_sz, &k_kind, &k_in_ubi))
+		if (!g_flash_job.active && !zwrt_load_flash_kernel_info(&k_off, &fit_sz, &k_kind, &k_in_ubi))
 			k_valid = true;
 		(void)k_in_ubi;
 
 		snprintf(out, sizeof(out),
 			 "{\"board\":\"" BOARD_BANNER_NAME " (" BOARD_MODEL ")\",\"version\":\"" PLAIN_VERSION "\",\"build_time\":\"" U_BOOT_DATE " " U_BOOT_TIME " " U_BOOT_TZ "\","
-			 "\"probe_ro\":%s,\"layout\":\"%s\",\"recovery_reason\":\"%s\","
+			 "\"probe_ro\":%s,\"flash_busy\":%s,\"layout\":\"%s\",\"recovery_reason\":\"%s\","
 			 "\"ip\":\"%u.%u.%u.%u\",\"http_reqs\":%u,\"arp\":%u,\"icmp\":%u,\"dhcp\":%u,"
 			 "\"dns\":%u,\"net_abort\":%u,\"telnet_conns\":%u,"
 			 "\"net_services\":{\"dhcpd\":%s,\"dnsd\":%s,\"dns_domain\":\"%s\",\"telnetd\":%s,"
@@ -1486,6 +1863,7 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 			 "\"last_upload\":{\"name\":\"%s\",\"size\":%u,\"addr\":\"0x%08lx\","
 			 "\"sha256\":\"%s\",\"kind\":\"%s\",\"bundle_valid\":%s,\"desc\":\"%s\"}}\n",
 			 jb(IS_ENABLED(CONFIG_ZWRT_PROBE_EDITION)),
+			 jb(g_flash_job.active),
 			 zwpt_active_layout_name(), zwbm_get_reason(),
 			 ipb[0], ipb[1], ipb[2], ipb[3],
 			 g_stat_http, g_stat_arp, g_stat_icmp, g_stat_dhcp,
@@ -1509,6 +1887,13 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 			 g_up.name, g_up.size, ZWRT_UPLOAD_BUF_ADDR,
 			 g_up.sha256_hex, g_up.format, jb(g_up.valid), g_up.desc);
 		http_queue_json(s, "200 OK", out);
+		return;
+	}
+
+	/* Centralized mutex: while async NAND flash job runs, block all other routes except pure-RAM /oplog */
+	if (g_flash_job.active && !route_is(is_get, path, "/oplog")) {
+		http_queue_json(s, "409 Conflict",
+				"{\"ok\":false,\"error\":\"flash_busy\",\"busy\":true}\n");
 		return;
 	}
 
@@ -2398,43 +2783,58 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 #else
 	/* 16. POST /flash-combo */
 	if (route_is(is_post, path, "/flash-combo")) {
-		char rst_s[8] = "";
-		bool rst;
-		ulong t0 = get_timer(0);
+		bool rst, is_async;
 		int ret;
 
+		if (httpd_flash_busy_reject(s))
+			return;
 		if (!req_uploaded_sha8(s, true))
 			return;
 		if (!strcmp(g_up.format, "UIMAGE-UBOOT")) {
 			http_json_err(s, 400, "UBOOT_UIMAGE_MISFLASH: use /uboot-update");
 			return;
 		}
-		rst = req_flag1("reset_data"); (void)rst_s;
-		ret = zwrt_httpd_flash_uploaded(rst);
+		rst = req_flag1("reset_data");
+		is_async = req_flag1("async");
+		ret = flash_job_start_combo(rst);
 		if (ret) {
 			http_json_fail(s, 500, ret, "flash_combo_failed");
 			return;
 		}
-		oplog_add("FLASH", "flash-combo %s (%u+%u B)", g_up.format, g_up.kern_len, g_up.root_len);
+		if (is_async) {
+			http_json_okf(s, "{\"ok\":true,\"async\":true,\"job_id\":%u,\"mode\":\"%s\","
+				      "\"target\":\"combo\",\"total_blks\":%u}\n",
+				      g_flash_job.job_id, g_flash_job.mode, g_flash_job.total_blks);
+			return;
+		}
+		ret = flash_job_run_sync();
+		if (ret) {
+			http_json_fail(s, 500, ret, "flash_combo_failed");
+			return;
+		}
 		http_json_okf(s, "{\"ok\":true,\"mode\":\"%s\",\"desc\":\"%s\",\"reset_data\":%s,"
 			      "\"kernel_written\":%u,\"rootfs_written\":%u,\"total_ms\":%lu,\"sha256\":\"%s\"}\n",
 			      g_up.format, g_up.desc, jb(rst),
-			      g_up.kern_len, g_up.root_len, get_timer(t0), g_up.sha256_hex);
+			      g_up.kern_len, g_up.root_len, g_flash_job.elapsed_ms, g_up.sha256_hex);
 		return;
 	}
 
 	/* 17. POST /flash-write */
 	if (route_is(is_post, path, "/flash-write")) {
 		char tgt[32] = "", off_s[24] = "", max_s[24] = "";
-		ulong t0 = get_timer(0);
+		bool is_async = req_flag1("async");
+		u32 prev_id = g_flash_job.job_id;
+		struct flash_stage_desc *st;
 		int ret;
 
+		if (httpd_flash_busy_reject(s))
+			return;
 		if (!req_uploaded_sha8(s, false))
 			return;
 		if (req_param("target", tgt, sizeof(tgt)) && tgt[0]) {
-			char frc_s[8] = "";
-			bool force = req_flag1("force"); (void)frc_s;
+			bool force = req_flag1("force");
 			u32 o = 0, sz = 0;
+
 			if (!resolve_part_or_err(s, tgt, &o, &sz, true))
 				return;
 			if (!force) {
@@ -2456,29 +2856,56 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 					return;
 				}
 			}
+			memset(&g_flash_job, 0, sizeof(g_flash_job));
+			g_flash_job.job_id  = prev_id;
+			g_flash_job.written = g_up.size;
+			strlcpy(g_flash_job.mode, "PARTITION", sizeof(g_flash_job.mode));
+			strlcpy(g_flash_job.target, tgt, sizeof(g_flash_job.target));
+			strlcpy(g_flash_job.sha256, g_up.sha256_hex, sizeof(g_flash_job.sha256));
+			st = &g_flash_job.stages[g_flash_job.stage_cnt++];
+			strlcpy(st->label, tgt, sizeof(st->label));
+			strlcpy(st->part_name, tgt, sizeof(st->part_name));
 			if (!strcmp(tgt, "ubi") && !memcmp((const void *)ZWRT_UPLOAD_BUF_ADDR, "hsqs", 4)) {
-				struct ubi_vol_spec vols[2] = {
-					{ "rootfs", (const u8 *)ZWRT_UPLOAD_BUF_ADDR, g_up.size, 1, 0 },
-					{ "rootfs_data", NULL, 0, 1, 1 },
-				};
-				ret = zx_nand_ubi_wrap_flash("ubi", vols, 2);
+				st->op = FJ_OP_UBI_WRAP;
+				st->vols[0] = (struct ubi_vol_spec){ "rootfs", (const u8 *)ZWRT_UPLOAD_BUF_ADDR, g_up.size, 1, 0 };
+				st->vols[1] = (struct ubi_vol_spec){ "rootfs_data", NULL, 0, 1, 1 };
+				st->nvols = 2;
 			} else if (!strcmp(tgt, "rootfs") && !memcmp((const void *)ZWRT_UPLOAD_BUF_ADDR, "hsqs", 4)) {
-				struct ubi_vol_spec v = { "rootfs", (const u8 *)ZWRT_UPLOAD_BUF_ADDR, g_up.size, 2, 0 };
-				ret = zx_nand_ubi_wrap_flash("rootfs", &v, 1);
+				st->op = FJ_OP_UBI_WRAP;
+				st->vols[0] = (struct ubi_vol_spec){ "rootfs", (const u8 *)ZWRT_UPLOAD_BUF_ADDR, g_up.size, 2, 0 };
+				st->nvols = 1;
 			} else {
-				ret = zx_nand_flash_partition(tgt, (const u8 *)ZWRT_UPLOAD_BUF_ADDR, g_up.size, true);
+				st->op = FJ_OP_RAW_PART;
+				st->data = (const u8 *)ZWRT_UPLOAD_BUF_ADDR;
+				st->len = g_up.size;
+				st->tail_clean = true;
 			}
 		} else if (req_param("off", off_s, sizeof(off_s)) &&
 			   req_param("max", max_s, sizeof(max_s))) {
 			u32 o = parse_u32_auto(off_s), m = parse_u32_auto(max_s);
+
 			strlcpy(tgt, "custom", sizeof(tgt));
-			ret = zx_nand_flash_range(o, m, (const u8 *)ZWRT_UPLOAD_BUF_ADDR, g_up.size, true);
-			if (ret == -EROFS) {
-				http_json_err(s, 403, "FENCE_BLOCKED");
-				return;
-			}
+			memset(&g_flash_job, 0, sizeof(g_flash_job));
+			g_flash_job.job_id  = prev_id;
+			g_flash_job.written = g_up.size;
+			strlcpy(g_flash_job.mode, "PARTITION", sizeof(g_flash_job.mode));
+			strlcpy(g_flash_job.target, tgt, sizeof(g_flash_job.target));
+			strlcpy(g_flash_job.sha256, g_up.sha256_hex, sizeof(g_flash_job.sha256));
+			st = &g_flash_job.stages[g_flash_job.stage_cnt++];
+			st->op = FJ_OP_RAW_RANGE;
+			strlcpy(st->label, "custom", sizeof(st->label));
+			st->part_off = o;
+			st->part_sz = m;
+			st->data = (const u8 *)ZWRT_UPLOAD_BUF_ADDR;
+			st->len = g_up.size;
+			st->tail_clean = true;
 		} else {
 			http_json_err(s, 400, "need target/off");
+			return;
+		}
+		ret = flash_job_prevalidate_and_start();
+		if (ret == -EROFS) {
+			http_json_err(s, 403, "FENCE_BLOCKED");
 			return;
 		}
 		if (ret) {
@@ -2486,35 +2913,73 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 					  "{\"ok\":false,\"target\":\"%s\",\"err\":%d}\n", tgt, ret);
 			return;
 		}
-		oplog_add("FLASH", "wrote %u B -> %s", g_up.size, tgt);
+		if (is_async) {
+			http_json_okf(s, "{\"ok\":true,\"async\":true,\"job_id\":%u,\"mode\":\"PARTITION\","
+				      "\"target\":\"%s\",\"total_blks\":%u}\n",
+				      g_flash_job.job_id, tgt, g_flash_job.total_blks);
+			return;
+		}
+		ret = flash_job_run_sync();
+		if (ret) {
+			http_json_statusf(s, "500 Internal Server Error",
+					  "{\"ok\":false,\"target\":\"%s\",\"err\":%d}\n", tgt, ret);
+			return;
+		}
 		http_json_okf(s, "{\"ok\":true,\"target\":\"%s\",\"written\":%u,\"ms\":%lu,\"sha256\":\"%s\"}\n",
-			      tgt, g_up.size, get_timer(t0), g_up.sha256_hex);
+			      tgt, g_up.size, g_flash_job.elapsed_ms, g_up.sha256_hex);
 		return;
 	}
 
 	/* 18. POST /flash-erase */
 	if (route_is(is_post, path, "/flash-erase")) {
-		char cf[16] = "", tgt[32] = "";
-		bool wr = false;
-		u32 o = 0, sz = 0;
-		ulong t0 = get_timer(0);
+		char tgt[32] = "";
+		bool is_async = req_flag1("async");
+		u32 o = 0, sz = 0, prev_id = g_flash_job.job_id;
+		struct flash_stage_desc *st;
 		int ret;
 
-		(void)cf; (void)wr;
+		if (httpd_flash_busy_reject(s))
+			return;
 		if (!req_confirm_word(s, "ERASE"))
 			return;
 		req_param("target", tgt, sizeof(tgt));
 		if (!resolve_part_or_err(s, tgt, &o, &sz, true))
 			return;
-		ret = zx_nand_erase_partition(tgt);
+		memset(&g_flash_job, 0, sizeof(g_flash_job));
+		g_flash_job.job_id    = prev_id;
+		g_flash_job.is_erase  = true;
+		g_flash_job.erase_off = o;
+		g_flash_job.erase_len = sz;
+		strlcpy(g_flash_job.mode, "ERASE", sizeof(g_flash_job.mode));
+		strlcpy(g_flash_job.target, tgt, sizeof(g_flash_job.target));
+		st = &g_flash_job.stages[g_flash_job.stage_cnt++];
+		st->op = FJ_OP_RAW_RANGE;
+		strlcpy(st->label, tgt, sizeof(st->label));
+		st->part_off = o;
+		st->part_sz = sz;
+		st->data = NULL;
+		st->len = 0;
+		st->tail_clean = true;
+		ret = flash_job_prevalidate_and_start();
 		if (ret) {
 			http_json_statusf(s, "500 Internal Server Error",
 					  "{\"ok\":false,\"error\":\"erase_failed\",\"err\":%d}\n", ret);
 			return;
 		}
-		oplog_add("FLASH", "erased partition %s", tgt);
+		if (is_async) {
+			http_json_okf(s, "{\"ok\":true,\"async\":true,\"job_id\":%u,\"mode\":\"ERASE\","
+				      "\"target\":\"%s\",\"total_blks\":%u}\n",
+				      g_flash_job.job_id, tgt, g_flash_job.total_blks);
+			return;
+		}
+		ret = flash_job_run_sync();
+		if (ret) {
+			http_json_statusf(s, "500 Internal Server Error",
+					  "{\"ok\":false,\"error\":\"erase_failed\",\"err\":%d}\n", ret);
+			return;
+		}
 		http_json_okf(s, "{\"ok\":true,\"target\":\"%s\",\"off\":\"0x%08x\",\"len\":%u,\"ms\":%lu}\n",
-			      tgt, o, sz, get_timer(t0));
+			      tgt, o, sz, g_flash_job.elapsed_ms);
 		return;
 	}
 
@@ -2884,6 +3349,10 @@ static noinline void telnet_on_payload(struct tcp_slot *s, const u8 *data, u32 l
 				telnet_queue_text(s, BOARD_PROMPT, false);
 				return;
 			}
+			if (g_flash_job.active) {
+				telnet_queue_text(s, "Flash job in progress; please wait.\n" BOARD_PROMPT, false);
+				return;
+			}
 			exec_cli_captured(s->tel_line, cli_out, sizeof(cli_out), &trunc);
 			snprintf(reply, sizeof(reply), "%s%s" BOARD_PROMPT,
 				 cli_out, trunc ? "\n[...truncated...]\n" : "");
@@ -2952,8 +3421,8 @@ static noinline void tcp_on_payload(struct tcp_slot *s, const u8 *data, u32 len)
 			const char *cl = ci_strstr(s->req_hdr, "content-length:");
 			const char *bd = ci_strstr(s->req_hdr, "boundary=");
 
-			if (g_upload_active) {
-				http_queue_json(s, "409 Conflict", "{\"ok\":false,\"error\":\"upload busy\"}\n");
+			if (g_upload_active || g_flash_job.active) {
+				http_queue_json(s, "409 Conflict", "{\"ok\":false,\"error\":\"upload/flash busy\"}\n");
 				return;
 			}
 			if (!cl) {
@@ -3557,8 +4026,16 @@ static void handle_tcp_rx(const u8 *pkt, u32 ip_hdr_len, u32 tcp_total_len)
 
 			s->rcv_nxt += new_bytes;
 			s->ack_pending++;
+			/* Send immediate TCP ACK for non-upload HTTP segments before running
+			 * synchronous handlers so slow operations never trigger client TCP RTO/RST. */
+			if (!s->is_upload && s->local_port == HTTP_PORT) {
+				tcp_slot_ctl(s, s->snd_nxt, TCP_ACK);
+				s->ack_pending = 0;
+			}
 			tcp_on_payload(s, tc + tcp_hdr_len + skip, new_bytes);
-			if (s->state == TCP_ESTABLISHED && s->tx_total == 0 &&
+			if (s->state != TCP_CLOSED)
+				s->last_rx_ms = get_timer(0);
+			if (s->state == TCP_ESTABLISHED && s->tx_total == 0 && s->ack_pending &&
 			    (!s->is_upload || s->ack_pending >= 2 || (flags & TCP_PSH))) {
 				tcp_slot_ctl(s, s->snd_nxt, TCP_ACK);
 				s->ack_pending = 0;
@@ -3796,7 +4273,7 @@ noinline void zwrt_bg_idle_poll(void)
 
 	if ((now - g_bg_last_wdt_ms) >= 250) {
 		zx_wdt_pet_all();
-		if (!g_upload_active) {
+		if (!g_upload_active && !g_flash_job.active) {
 			u32 cur_m;
 			zx_eth_poll_link_changes();
 			cur_m = zx_eth_get_active_mask();
@@ -3807,12 +4284,20 @@ noinline void zwrt_bg_idle_poll(void)
 		g_bg_last_wdt_ms = now;
 	}
 
-	if ((now - g_bg_last_led_ms) >= (g_upload_active ? 100UL : 500UL)) {
+	if ((now - g_bg_last_led_ms) >= ((g_upload_active || g_flash_job.active) ? 100UL : 500UL)) {
 		g_bg_led_on = !g_bg_led_on;
 		zx_board_led_set_role(ZX_LED_WPS, g_bg_led_on);
 		zx_board_led_set_role(ZX_LED_LOS, g_bg_led_on);
 		g_bg_last_led_ms = now;
 	}
+
+#if !IS_ENABLED(CONFIG_ZWRT_PROBE_EDITION)
+	if (g_flash_job.active) {
+		flash_job_tick();
+		g_bg_poll_busy = false;
+		return;
+	}
+#endif
 
 	if ((g_defer_boot_flash && now >= g_defer_boot_flash_ms) ||
 	    (g_defer_boot_ram && now >= g_defer_boot_ram_ms)) {
