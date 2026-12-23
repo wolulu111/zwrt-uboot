@@ -92,6 +92,9 @@ config ZWRT_BOARD_CMDC_HX5_FM1PRO
 config ZWRT_BOARD_ZTE_HX5_FM1PRO
 	bool "ZTE ZXHN HX5-FM1Pro (ZX279132, zx279132-zte-hx5-fm1pro.dts)"
 
+config ZWRT_BOARD_D849N_CM
+	bool "Skyworth SK-D849N CM (ZX279133, zx279133-skyworth-d849n-cm.dts)"
+
 config ZWRT_BOARD_ZX279133_PROBE
 	bool "ZTE ZX279133 Hardware Adaptation Probe (Read-Only) (ZX279133, zx279133.dtsi (probe-ro))"
 
