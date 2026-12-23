@@ -1,0 +1,252 @@
+name: Build All ZWRT U-Boot Targets (incl. D849N CM)
+
+on:
+  workflow_dispatch:
+    inputs:
+      boards:
+        description: '可选：只编译指定机型 slug（空格分隔，如 d849n_cm f7005mv3），留空=全部机型'
+        required: false
+        default: ''
+        type: string
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: zwrt-uboot-build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CROSS_COMPILE: aarch64-linux-gnu-
+  STRIP: aarch64-linux-gnu-strip
+
+jobs:
+  generate:
+    name: Regenerate board profiles from ZWRT DTS
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.gen.outputs.changed }}
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+
+      - name: Install generator dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends gcc device-tree-compiler
+
+      - name: Generate decoupled U-Boot profiles, DTS, defconfigs and manifest
+        id: gen
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/zwrt_zte/zwrt_dts_to_uboot.py --uboot-root .
+          test -f configs/zte_d849n_cm_defconfig
+          test -f configs/zte_d849n_cm_probe_defconfig
+          test -f board/zte/zx27913x/profiles/d849n_cm.h
+          python3 - <<'PY'
+          import json
+          m = json.load(open('tools/zwrt_zte/zwrt_boards_manifest.json', encoding='utf-8'))
+          b = next((x for x in m['boards'] if x['slug'] == 'd849n_cm'), None)
+          assert b is not None, 'd849n_cm missing in manifest'
+          assert b['compatibles'][0] == 'skyworth,sk-d849n', b['compatibles']
+          assert b['openwrt_device'] == 'skyworth_sk-d849n', b['openwrt_device']
+          assert b['def_kern_off'] == 0x02200000 and b['def_kern_size'] == 0x02000000, b
+          assert b['def_ubi_off'] == 0x09c00000 and b['def_ubi_size'] == 0x06000000, b
+          print('[OK] d849n_cm manifest validated:', b['model'], b['compatibles'],
+                'kernel=0x%08x+%08x' % (b['def_kern_off'], b['def_kern_size']),
+                'ubi=0x%08x+%08x' % (b['def_ubi_off'], b['def_ubi_size']))
+          PY
+          if ! git diff --quiet || [ -n "$(git ls-files --others --exclude-standard)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -A
+            git commit -m "ci: regenerate U-Boot board profiles incl. d849n_cm [skip ci]"
+            git push origin HEAD:main
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  prepare:
+    name: Resolve target matrix
+    needs: generate
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.gen.outputs.matrix }}
+      count: ${{ steps.gen.outputs.count }}
+    steps:
+      - name: Checkout main (with generated profiles)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+      - name: Discover all supported targets from configs/zte_*_defconfig
+        id: gen
+        shell: bash
+        env:
+          BOARDS_FILTER: ${{ inputs.boards }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import glob, json, os, re, sys
+          targets = []
+          for p in sorted(glob.glob("configs/zte_*_defconfig")):
+              m = re.match(r"configs/zte_(.+)_defconfig$", p)
+              if m:
+                  targets.append(m.group(1))
+          man = json.load(open("tools/zwrt_zte/zwrt_boards_manifest.json", encoding="utf-8"))
+          installer_slugs = {b["slug"] for b in man.get("boards", [])}
+          flt = [x for x in os.environ.get("BOARDS_FILTER", "").split() if x]
+          if flt:
+              wanted = set(flt) | {f + "_probe" for f in flt}
+              targets = [t for t in targets if t in wanted]
+          if not targets:
+              raise SystemExit("No targets matched")
+          matrix = [{"target": t, "installer": "true" if t in installer_slugs else "false"} for t in targets]
+          print("matrix=" + json.dumps(matrix, separators=(",", ":")))
+          print("count=" + str(len(matrix)))
+          print("Targets (%d): %s" % (len(matrix), ", ".join(targets)), file=sys.stderr, flush=True)
+          PY
+
+  build:
+    name: ${{ matrix.target }}
+    needs: [generate, prepare]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 24
+      matrix:
+        include: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            build-essential bison flex libssl-dev libgnutls28-dev uuid-dev swig \
+            python3-dev python3-pyelftools libpython3-dev device-tree-compiler \
+            bc cpio lz4 zstd libncurses-dev \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu libc6-dev-arm64-cross
+
+      - name: Build U-Boot + standalone .uimg (${{ matrix.target }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          t="${{ matrix.target }}"
+          make O=build CROSS_COMPILE="${CROSS_COMPILE}" "zte_${t}_defconfig"
+          make O=build CROSS_COMPILE="${CROSS_COMPILE}" -j"$(nproc)" u-boot.bin
+          mkdir -p out
+          img_name="ZWRT-2026.10-${t}"
+          img_name="${img_name:0:31}"
+          build/tools/mkimage -A arm64 -O u-boot -T standalone -C none \
+            -a 0x81000000 -e 0x81000000 -n "${img_name}" \
+            -d build/u-boot.bin "out/u-boot-zwrt-${t}.uimg"
+          "${CROSS_COMPILE}objdump" -t build/u-boot > "out/u-boot-zwrt-${t}.sym"
+          sz=$(stat -c%s "out/u-boot-zwrt-${t}.uimg")
+          echo "### ${t}: uImage ${sz} B / 262144 B (headroom $((262144 - sz)) B)" >> "$GITHUB_STEP_SUMMARY"
+          if [ "${sz}" -gt 262144 ]; then
+            echo "::error::uImage ${t} (${sz} B) exceeds the 256 KiB slot limit"
+            exit 1
+          fi
+
+      - name: Build single-binary ARM64 installer (${{ matrix.target }})
+        if: matrix.installer == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          t="${{ matrix.target }}"
+          ./tools/zwrt_zte/build_installer.sh --board "${t}" --cc "${CROSS_COMPILE}gcc" \
+            "out/u-boot-zwrt-${t}.uimg" "out/zwrt-uboot-install-${t}"
+          file "out/zwrt-uboot-install-${t}"
+          ls -l "out/zwrt-uboot-install-${t}"
+
+      - name: Upload per-target artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: zwrt-uboot-${{ matrix.target }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 30
+
+  package:
+    name: Package all artifacts
+    needs: [generate, prepare, build]
+    if: always() && needs.prepare.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+
+      - name: Download all target artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: zwrt-uboot-*
+          path: dist
+          merge-multiple: true
+
+      - name: Run host regression tests on real images
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -l dist
+          python3 tools/zwrt_zte/test_zwrt_uboot_host.py dist/u-boot-zwrt-*.uimg
+
+      - name: Generate SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum u-boot-zwrt-*.uimg zwrt-uboot-install-* 2>/dev/null > SHA256SUMS.txt || \
+            sha256sum u-boot-zwrt-*.uimg > SHA256SUMS.txt
+          wc -l SHA256SUMS.txt
+
+      - name: Create combined zip package
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          zip -q -r zwrt-uboot-all.zip u-boot-zwrt-*.uimg zwrt-uboot-install-* SHA256SUMS.txt
+          ls -lh zwrt-uboot-all.zip
+
+      - name: Upload combined artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: zwrt-uboot-all
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mapfile -t files < <(ls dist/u-boot-zwrt-*.uimg dist/zwrt-uboot-install-* dist/SHA256SUMS.txt dist/zwrt-uboot-all.zip)
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            tag="${GITHUB_REF_NAME}"
+          else
+            tag="build-${GITHUB_RUN_NUMBER}"
+          fi
+          echo "Publishing release ${tag} with ${#files[@]} assets"
+          if gh release view "${tag}" >/dev/null 2>&1; then
+            gh release upload "${tag}" "${files[@]}" --clobber
+          else
+            gh release create "${tag}" "${files[@]}" \
+              --target "${GITHUB_SHA}" \
+              --title "ZWRT U-Boot 2026.10 · ${tag} (${GITHUB_SHA::7})" \
+              --notes "ZWRT U-Boot 2026.10 全机型云编译产物（run #${GITHUB_RUN_NUMBER}，提交 ${GITHUB_SHA::7}）。包含全部机型 .uimg、单文件安装器、SHA256SUMS.txt 及汇总包 zwrt-uboot-all.zip（含 D849N CM）。"
+          fi
