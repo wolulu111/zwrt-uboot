@@ -4956,6 +4956,263 @@
       ]
     },
     {
+      "slug": "d849n_cm",
+      "vendor": "skyworth",
+      "raw_model": "d849n-cm",
+      "openwrt_device": "skyworth_sk-d849n-cm",
+      "is_probe_edition": 0,
+      "is_generic_probe": 0,
+      "target_name": "zte_d849n_cm",
+      "probe_target_name": "zte_d849n_cm_probe",
+      "prod_defconfig": "zte_d849n_cm_defconfig",
+      "probe_defconfig": "zte_d849n_cm_probe_defconfig",
+      "prod_uimg_stem": "d849n_cm-zx279133",
+      "probe_uimg_stem": "d849n_cm-zx279133-probe-ro",
+      "probe_banner_name": "d849n_cm ZX279133 [PROBE-RO]",
+      "probe_prompt": "D849N-CM-PROBE> ",
+      "covers_variants": [
+        "Skyworth SK-D849N CM (China Mobile, 196M zxboot-ubi concat: kernel@0x2200000 32M + ubiconcat0 32M@0x200000 + ubiconcat1 164M@0x5c00000)"
+      ],
+      "kconfig_sym": "ZWRT_BOARD_D849N_CM",
+      "dts_file": "zx279133-skyworth-d849n-cm.dts",
+      "dts_sha256": "97a18de6535b75d39a936cc0220e144b731fedef562c6255c97e6762ccd31c38",
+      "uboot_dts_stem": "zx279133-skyworth-d849n-cm-uboot",
+      "model": "Skyworth SK-D849N CM",
+      "compatibles": [
+        "skyworth,sk-d849n-cm",
+        "zte,zx279133"
+      ],
+      "soc": "ZX279133",
+      "soc_tag": "zx279133",
+      "is_zx279132": 0,
+      "mtd1_size": 2097152,
+      "stock_env_size": 131072,
+      "nand_page_size": 2048,
+      "ext_phy_mdio_bus": 1,
+      "ext_phy_addr": 5,
+      "has_ext_lan1": 1,
+      "has_ge_port0": 0,
+      "ge0_silk_lan": 1,
+      "bdinfo_vid": -1,
+      "banner_name": "d849n_cm ZX279133",
+      "prompt": "D849N-CM-UBoot> ",
+      "secmon_start": 2683764736,
+      "sfc_cs_off": 44,
+      "sfc_cs_mask": 536870912,
+      "has_zx279201": 0,
+      "ssp0_cfg_default": 120,
+      "ssp0_has_p1_1": 1,
+      "primary_xmac": 0,
+      "primary_hw_port": 5,
+      "serdes_lane": 0,
+      "woe_ext_32b": 0,
+      "ge_silk_lan": [
+        2,
+        3,
+        4
+      ],
+      "phy_rst_gpio": -1,
+      "phy_rst_active_low": 1,
+      "phy_rst_release_only": 1,
+      "pad_cfg": [
+        [
+          88,
+          579084450
+        ]
+      ],
+      "led_is_sr": 0,
+      "sr_data_gpio": 23,
+      "sr_clk_gpio": 26,
+      "sr_latch_gpio": 27,
+      "sr_num_leds": 16,
+      "sr_has_map": 0,
+      "sr_role_bits": [
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1
+      ],
+      "sr_named_leds": [],
+      "gpio_leds": [
+        {
+          "name": "power",
+          "gpio": 10,
+          "active_low": 1,
+          "default_on": 1,
+          "role": 0
+        },
+        {
+          "name": "pon",
+          "gpio": 63,
+          "active_low": 1,
+          "default_on": 0,
+          "role": 1
+        },
+        {
+          "name": "los",
+          "gpio": 9,
+          "active_low": 1,
+          "default_on": 0,
+          "role": 2
+        },
+        {
+          "name": "net",
+          "gpio": 24,
+          "active_low": 1,
+          "default_on": 0,
+          "role": 3
+        },
+        {
+          "name": "lan2",
+          "gpio": 67,
+          "active_low": 1,
+          "default_on": 0,
+          "role": 10
+        },
+        {
+          "name": "lan3",
+          "gpio": 68,
+          "active_low": 1,
+          "default_on": 0,
+          "role": 11
+        },
+        {
+          "name": "lan4",
+          "gpio": 69,
+          "active_low": 1,
+          "default_on": 0,
+          "role": 12
+        },
+        {
+          "name": "wlan",
+          "gpio": 65,
+          "active_low": 1,
+          "default_on": 0,
+          "role": 4
+        },
+        {
+          "name": "wps",
+          "gpio": 13,
+          "active_low": 1,
+          "default_on": 0,
+          "role": 5
+        },
+        {
+          "name": "usb",
+          "gpio": 21,
+          "active_low": 1,
+          "default_on": 0,
+          "role": 6
+        },
+        {
+          "name": "phone",
+          "gpio": 26,
+          "active_low": 1,
+          "default_on": 0,
+          "role": 7
+        }
+      ],
+      "keys": [
+        {
+          "name": "reset",
+          "gpio": 0,
+          "active_low": 1,
+          "source": "zwrt-dts"
+        }
+      ],
+      "reset_key_gpio": 0,
+      "reset_key_active_low": 1,
+      "fence_start": 2097152,
+      "fence_end": 268435456,
+      "ro_hole_start": 69206016,
+      "ro_hole_end": 96468992,
+      "ro_hole_count": 1,
+      "has_dts_tail_bbt": 0,
+      "def_kern_off": 35651584,
+      "def_kern_size": 33554432,
+      "def_ubi_off": 96468992,
+      "def_ubi_size": 171966464,
+      "bootmeta_off": 68157440,
+      "has_dedicated_bootmeta": 0,
+      "layout_name": "zwrt-d849n_cm-dts",
+      "user_parts": [
+        {
+          "name": "kernel",
+          "offset": 35651584,
+          "size": 33554432,
+          "dts_read_only": false,
+          "is_ubi": false
+        },
+        {
+          "name": "ubiconcat0",
+          "offset": 2097152,
+          "size": 33554432,
+          "dts_read_only": false,
+          "is_ubi": true
+        },
+        {
+          "name": "ubiconcat1",
+          "offset": 96468992,
+          "size": 171966464,
+          "dts_read_only": false,
+          "is_ubi": true
+        }
+      ],
+      "ro_parts": [
+        {
+          "name": "u-boot",
+          "offset": 0,
+          "size": 2097152,
+          "dts_read_only": true,
+          "is_ubi": false
+        },
+        {
+          "name": "others",
+          "offset": 69206016,
+          "size": 6291456,
+          "dts_read_only": true,
+          "is_ubi": false
+        },
+        {
+          "name": "parameter tags",
+          "offset": 75497472,
+          "size": 4194304,
+          "dts_read_only": true,
+          "is_ubi": false
+        },
+        {
+          "name": "usercfg",
+          "offset": 79691776,
+          "size": 8388608,
+          "dts_read_only": true,
+          "is_ubi": false
+        },
+        {
+          "name": "middleware",
+          "offset": 88080384,
+          "size": 4194304,
+          "dts_read_only": true,
+          "is_ubi": false
+        },
+        {
+          "name": "wlan",
+          "offset": 92274688,
+          "size": 4194304,
+          "dts_read_only": true,
+          "is_ubi": false
+        }
+      ]
+    },
+    {
       "slug": "sk_d840l",
       "vendor": "skyworth",
       "raw_model": "sk-d840l",
@@ -7007,298 +7264,6 @@
           "is_ubi": false
         }
       ]
-    },
-    {
-      "slug": "d849n_cm",
-      "vendor": "skyworth",
-      "raw_model": "d849n-cm",
-      "openwrt_device": "skyworth_sk-d849n",
-      "is_probe_edition": 0,
-      "is_generic_probe": 0,
-      "target_name": "zte_d849n_cm",
-      "probe_target_name": "zte_d849n_cm_probe",
-      "prod_defconfig": "zte_d849n_cm_defconfig",
-      "probe_defconfig": "zte_d849n_cm_probe_defconfig",
-      "prod_uimg_stem": "d849n_cm-zx279133",
-      "probe_uimg_stem": "d849n_cm-zx279133-probe-ro",
-      "probe_banner_name": "d849n_cm ZX279133 [PROBE-RO]",
-      "probe_prompt": "D849N-CM-PROBE> ",
-      "covers_variants": [
-        "Skyworth SK-D849N CM (China Mobile, kernel@0x2200000 32M + ubi@0x9c00000 96M)"
-      ],
-      "kconfig_sym": "ZWRT_BOARD_D849N_CM",
-      "dts_file": "zx279133-skyworth-d849n-cm.dts",
-      "dts_sha256": "ec19d7c3ceee56326352721e3e128a18175035f638f5ed876e1d52476acc459f",
-      "uboot_dts_stem": "zx279133-skyworth-d849n-cm-uboot",
-      "model": "Skyworth SK-D849N CM",
-      "compatibles": [
-        "skyworth,sk-d849n",
-        "zte,zx279133"
-      ],
-      "soc": "ZX279133",
-      "soc_tag": "zx279133",
-      "is_zx279132": 0,
-      "mtd1_size": 2097152,
-      "stock_env_size": 131072,
-      "nand_page_size": 2048,
-      "ext_phy_mdio_bus": 1,
-      "ext_phy_addr": 5,
-      "has_ext_lan1": 1,
-      "has_ge_port0": 0,
-      "ge0_silk_lan": 1,
-      "bdinfo_vid": -1,
-      "banner_name": "d849n_cm ZX279133",
-      "prompt": "D849N-CM-UBoot> ",
-      "secmon_start": 2683764736,
-      "sfc_cs_off": 44,
-      "sfc_cs_mask": 536870912,
-      "has_zx279201": 0,
-      "ssp0_cfg_default": 120,
-      "ssp0_has_p1_1": 1,
-      "primary_xmac": 0,
-      "primary_hw_port": 5,
-      "serdes_lane": 0,
-      "woe_ext_32b": 0,
-      "ge_silk_lan": [
-        2,
-        3,
-        4
-      ],
-      "phy_rst_gpio": -1,
-      "phy_rst_active_low": 1,
-      "phy_rst_release_only": 1,
-      "pad_cfg": [
-        [
-          88,
-          579084450
-        ]
-      ],
-      "led_is_sr": 0,
-      "sr_data_gpio": 23,
-      "sr_clk_gpio": 26,
-      "sr_latch_gpio": 27,
-      "sr_num_leds": 16,
-      "sr_has_map": 0,
-      "sr_role_bits": [
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1
-      ],
-      "sr_named_leds": [],
-      "gpio_leds": [
-        {
-          "name": "power",
-          "gpio": 10,
-          "active_low": 1,
-          "default_on": 1,
-          "role": 0
-        },
-        {
-          "name": "pon",
-          "gpio": 63,
-          "active_low": 1,
-          "default_on": 0,
-          "role": 1
-        },
-        {
-          "name": "los",
-          "gpio": 9,
-          "active_low": 1,
-          "default_on": 0,
-          "role": 2
-        },
-        {
-          "name": "net",
-          "gpio": 24,
-          "active_low": 1,
-          "default_on": 0,
-          "role": 3
-        },
-        {
-          "name": "lan2",
-          "gpio": 67,
-          "active_low": 1,
-          "default_on": 0,
-          "role": 10
-        },
-        {
-          "name": "lan3",
-          "gpio": 68,
-          "active_low": 1,
-          "default_on": 0,
-          "role": 11
-        },
-        {
-          "name": "lan4",
-          "gpio": 69,
-          "active_low": 1,
-          "default_on": 0,
-          "role": 12
-        },
-        {
-          "name": "wlan",
-          "gpio": 65,
-          "active_low": 1,
-          "default_on": 0,
-          "role": 4
-        },
-        {
-          "name": "wps",
-          "gpio": 13,
-          "active_low": 1,
-          "default_on": 0,
-          "role": 5
-        },
-        {
-          "name": "usb",
-          "gpio": 21,
-          "active_low": 1,
-          "default_on": 0,
-          "role": 6
-        },
-        {
-          "name": "phone",
-          "gpio": 26,
-          "active_low": 1,
-          "default_on": 0,
-          "role": 7
-        }
-      ],
-      "keys": [
-        {
-          "name": "reset",
-          "gpio": 0,
-          "active_low": 1,
-          "source": "zwrt-dts"
-        }
-      ],
-      "reset_key_gpio": 0,
-      "reset_key_active_low": 1,
-      "fence_start": 35651584,
-      "fence_end": 264241152,
-      "ro_hole_start": 69206016,
-      "ro_hole_end": 163577856,
-      "ro_hole_count": 1,
-      "has_dts_tail_bbt": 0,
-      "def_kern_off": 35651584,
-      "def_kern_size": 33554432,
-      "def_ubi_off": 163577856,
-      "def_ubi_size": 100663296,
-      "bootmeta_off": 68157440,
-      "has_dedicated_bootmeta": 0,
-      "layout_name": "zwrt-d849n_cm-dts",
-      "user_parts": [
-        {
-          "name": "kernel",
-          "offset": 35651584,
-          "size": 33554432,
-          "dts_read_only": false,
-          "is_ubi": false
-        },
-        {
-          "name": "ubi",
-          "offset": 163577856,
-          "size": 100663296,
-          "dts_read_only": false,
-          "is_ubi": true
-        }
-      ],
-      "ro_parts": [
-        {
-          "name": "u-boot",
-          "offset": 0,
-          "size": 2097152,
-          "dts_read_only": true,
-          "is_ubi": false
-        },
-        {
-          "name": "kernel0",
-          "offset": 2097152,
-          "size": 33554432,
-          "dts_read_only": true,
-          "is_ubi": false
-        },
-        {
-          "name": "others",
-          "offset": 69206016,
-          "size": 6291456,
-          "dts_read_only": true,
-          "is_ubi": false
-        },
-        {
-          "name": "parameter tags",
-          "offset": 75497472,
-          "size": 4194304,
-          "dts_read_only": true,
-          "is_ubi": false
-        },
-        {
-          "name": "usercfg",
-          "offset": 79691776,
-          "size": 8388608,
-          "dts_read_only": true,
-          "is_ubi": false
-        },
-        {
-          "name": "middleware",
-          "offset": 88080384,
-          "size": 4194304,
-          "dts_read_only": true,
-          "is_ubi": false
-        },
-        {
-          "name": "wlan",
-          "offset": 92274688,
-          "size": 4194304,
-          "dts_read_only": true,
-          "is_ubi": false
-        },
-        {
-          "name": "phoneapp0",
-          "offset": 96468992,
-          "size": 2097152,
-          "dts_read_only": true,
-          "is_ubi": false
-        },
-        {
-          "name": "phoneapp1",
-          "offset": 98566144,
-          "size": 2097152,
-          "dts_read_only": true,
-          "is_ubi": false
-        },
-        {
-          "name": "osgi0",
-          "offset": 100663296,
-          "size": 31457280,
-          "dts_read_only": true,
-          "is_ubi": false
-        },
-        {
-          "name": "osgi1",
-          "offset": 132120576,
-          "size": 31457280,
-          "dts_read_only": true,
-          "is_ubi": false
-        },
-        {
-          "name": "awifi",
-          "offset": 264241152,
-          "size": 4194304,
-          "dts_read_only": true,
-          "is_ubi": false
-        }
-      ]
     }
   ],
   "per_board_probe_targets": [
@@ -7534,6 +7499,17 @@
       "model": "Skyworth SK-D849N CU [Per-Board PROBE-RO]"
     },
     {
+      "slug": "d849n_cm_probe",
+      "board_slug": "d849n_cm",
+      "target_name": "zte_d849n_cm_probe",
+      "defconfig": "zte_d849n_cm_probe_defconfig",
+      "uimg_stem": "d849n_cm-zx279133-probe-ro",
+      "soc": "ZX279133",
+      "is_zx279132": 0,
+      "is_generic_probe": 0,
+      "model": "Skyworth SK-D849N CM [Per-Board PROBE-RO]"
+    },
+    {
       "slug": "sk_d840l_probe",
       "board_slug": "sk_d840l",
       "target_name": "zte_sk_d840l_probe",
@@ -7620,17 +7596,6 @@
       "is_zx279132": 1,
       "is_generic_probe": 0,
       "model": "ZTE ZXHN HX5-FM1Pro [Per-Board PROBE-RO]"
-    },
-    {
-      "slug": "d849n_cm_probe",
-      "board_slug": "d849n_cm",
-      "target_name": "zte_d849n_cm_probe",
-      "defconfig": "zte_d849n_cm_probe_defconfig",
-      "uimg_stem": "d849n_cm-zx279133-probe-ro",
-      "soc": "ZX279133",
-      "is_zx279132": 0,
-      "is_generic_probe": 0,
-      "model": "Skyworth SK-D849N CM [Per-Board PROBE-RO]"
     }
   ],
   "generic_probe_targets": [
@@ -8100,6 +8065,17 @@
       "model": "Skyworth SK-D849N CU [Per-Board PROBE-RO]"
     },
     {
+      "slug": "d849n_cm_probe",
+      "board_slug": "d849n_cm",
+      "target_name": "zte_d849n_cm_probe",
+      "defconfig": "zte_d849n_cm_probe_defconfig",
+      "uimg_stem": "d849n_cm-zx279133-probe-ro",
+      "soc": "ZX279133",
+      "is_zx279132": 0,
+      "is_generic_probe": 0,
+      "model": "Skyworth SK-D849N CM [Per-Board PROBE-RO]"
+    },
+    {
       "slug": "sk_d840l_probe",
       "board_slug": "sk_d840l",
       "target_name": "zte_sk_d840l_probe",
@@ -8186,17 +8162,6 @@
       "is_zx279132": 1,
       "is_generic_probe": 0,
       "model": "ZTE ZXHN HX5-FM1Pro [Per-Board PROBE-RO]"
-    },
-    {
-      "slug": "d849n_cm_probe",
-      "board_slug": "d849n_cm",
-      "target_name": "zte_d849n_cm_probe",
-      "defconfig": "zte_d849n_cm_probe_defconfig",
-      "uimg_stem": "d849n_cm-zx279133-probe-ro",
-      "soc": "ZX279133",
-      "is_zx279132": 0,
-      "is_generic_probe": 0,
-      "model": "Skyworth SK-D849N CM [Per-Board PROBE-RO]"
     },
     {
       "slug": "zx279133_probe",

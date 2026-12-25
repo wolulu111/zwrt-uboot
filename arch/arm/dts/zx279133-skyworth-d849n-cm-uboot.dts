@@ -4,7 +4,7 @@
 
 / {
 	model = "d849n_cm ZX279133 (Skyworth SK-D849N CM)";
-	compatible = "skyworth,sk-d849n", "zte,zx279133";
+	compatible = "skyworth,sk-d849n-cm", "zte,zx279133";
 	#address-cells = <2>;
 	#size-cells = <2>;
 

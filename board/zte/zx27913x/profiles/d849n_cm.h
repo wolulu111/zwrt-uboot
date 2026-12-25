@@ -49,18 +49,18 @@
 #define BOARD_SR_HAS_MAP          0
 #define BOARD_RESET_KEY_GPIO      (0)
 #define BOARD_RESET_KEY_ACT_LOW   1
-#define BOARD_FENCE_START         0x02200000U
-#define BOARD_FENCE_START_STR     "0x02200000"
-#define BOARD_FENCE_MIB           34U
-#define BOARD_FENCE_MIB_STR       "34"
-#define BOARD_DTS_FENCE_END       0x0fc00000U
+#define BOARD_FENCE_START         0x00200000U
+#define BOARD_FENCE_START_STR     "0x00200000"
+#define BOARD_FENCE_MIB           2U
+#define BOARD_FENCE_MIB_STR       "2"
+#define BOARD_DTS_FENCE_END       0x10000000U
 #define BOARD_RO_HOLE_START       0x04200000U
-#define BOARD_RO_HOLE_END         0x09c00000U
+#define BOARD_RO_HOLE_END         0x05c00000U
 #define BOARD_HAS_DTS_TAIL_BBT    0
 #define BOARD_DEF_KERN_OFF        0x02200000U
 #define BOARD_DEF_KERN_SIZE       0x02000000U
-#define BOARD_DEF_UBI_OFF         0x09c00000U
-#define BOARD_DEF_UBI_SIZE        0x06000000U
+#define BOARD_DEF_UBI_OFF         0x05c00000U
+#define BOARD_DEF_UBI_SIZE        0x0a400000U
 #define BOARD_BOOTMETA_OFF        0x04100000U
 #define BOARD_HAS_DEDICATED_BOOTMETA 0
 #define BOARD_PAD_CFG_COUNT       1U
@@ -72,9 +72,9 @@
 #define BOARD_GPIO_LED_ITEMS      { "power", 10U, 1U, 1U, 0 }, { "pon", 63U, 1U, 0U, 1 }, { "los", 9U, 1U, 0U, 2 }, { "net", 24U, 1U, 0U, 3 }, { "lan2", 67U, 1U, 0U, 10 }, { "lan3", 68U, 1U, 0U, 11 }, { "lan4", 69U, 1U, 0U, 12 }, { "wlan", 65U, 1U, 0U, 4 }, { "wps", 13U, 1U, 0U, 5 }, { "usb", 21U, 1U, 0U, 6 }, { "phone", 26U, 1U, 0U, 7 }
 #define BOARD_KEY_COUNT           1U
 #define BOARD_KEY_ITEMS           { "reset", 0U, 1U }
-#define BOARD_USER_PART_COUNT     2U
-#define BOARD_USER_PART_ITEMS     { "kernel", 0x02200000U, 0x02000000U, 0U }, { "ubi", 0x09c00000U, 0x06000000U, 1U }
-#define BOARD_RO_PART_COUNT       12U
-#define BOARD_RO_PART_ITEMS       { "u-boot", 0x00000000U, 0x00200000U, 0U }, { "kernel0", 0x00200000U, 0x02000000U, 0U }, { "others", 0x04200000U, 0x00600000U, 0U }, { "parameter tags", 0x04800000U, 0x00400000U, 0U }, { "usercfg", 0x04c00000U, 0x00800000U, 0U }, { "middleware", 0x05400000U, 0x00400000U, 0U }, { "wlan", 0x05800000U, 0x00400000U, 0U }, { "phoneapp0", 0x05c00000U, 0x00200000U, 0U }, { "phoneapp1", 0x05e00000U, 0x00200000U, 0U }, { "osgi0", 0x06000000U, 0x01e00000U, 0U }, { "osgi1", 0x07e00000U, 0x01e00000U, 0U }, { "awifi", 0x0fc00000U, 0x00400000U, 0U }
+#define BOARD_USER_PART_COUNT     3U
+#define BOARD_USER_PART_ITEMS     { "kernel", 0x02200000U, 0x02000000U, 0U }, { "ubiconcat0", 0x00200000U, 0x02000000U, 1U }, { "ubiconcat1", 0x05c00000U, 0x0a400000U, 1U }
+#define BOARD_RO_PART_COUNT       6U
+#define BOARD_RO_PART_ITEMS       { "u-boot", 0x00000000U, 0x00200000U, 0U }, { "others", 0x04200000U, 0x00600000U, 0U }, { "parameter tags", 0x04800000U, 0x00400000U, 0U }, { "usercfg", 0x04c00000U, 0x00800000U, 0U }, { "middleware", 0x05400000U, 0x00400000U, 0U }, { "wlan", 0x05800000U, 0x00400000U, 0U }
 
 #endif /* _ZWRT_BOARD_PROFILE_D849N_CM_H_ */
