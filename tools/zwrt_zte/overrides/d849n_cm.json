@@ -1,6 +1,6 @@
 {
-  "openwrt_device": "skyworth_sk-d849n",
+  "openwrt_device": "skyworth_sk-d849n-cm",
   "covers_variants": [
-    "Skyworth SK-D849N CM (China Mobile, kernel@0x2200000 32M + ubi@0x9c00000 96M)"
+    "Skyworth SK-D849N CM (China Mobile, 196M zxboot-ubi concat: kernel@0x2200000 32M + ubiconcat0 32M@0x200000 + ubiconcat1 164M@0x5c00000)"
   ]
 }

@@ -55,13 +55,28 @@ jobs:
           m = json.load(open('tools/zwrt_zte/zwrt_boards_manifest.json', encoding='utf-8'))
           b = next((x for x in m['boards'] if x['slug'] == 'd849n_cm'), None)
           assert b is not None, 'd849n_cm missing in manifest'
-          assert b['compatibles'][0] == 'skyworth,sk-d849n', b['compatibles']
-          assert b['openwrt_device'] == 'skyworth_sk-d849n', b['openwrt_device']
+          assert b['compatibles'][0] == 'skyworth,sk-d849n-cm', b['compatibles']
+          assert b['openwrt_device'] == 'skyworth_sk-d849n-cm', b['openwrt_device']
           assert b['def_kern_off'] == 0x02200000 and b['def_kern_size'] == 0x02000000, b
-          assert b['def_ubi_off'] == 0x09c00000 and b['def_ubi_size'] == 0x06000000, b
+          assert b['def_ubi_off'] == 0x05c00000 and b['def_ubi_size'] == 0x0a400000, b
+          ups = {p['name']: (p['offset'], p['size']) for p in b['user_parts']}
+          assert ups == {
+              'kernel': (0x02200000, 0x02000000),
+              'ubiconcat0': (0x00200000, 0x02000000),
+              'ubiconcat1': (0x05c00000, 0x0a400000),
+          }, ups
+          ros = {p['name']: (p['offset'], p['size']) for p in b['ro_parts']}
+          assert ros == {
+              'u-boot': (0x00000000, 0x00200000),
+              'others': (0x04200000, 0x00600000),
+              'parameter tags': (0x04800000, 0x00400000),
+              'usercfg': (0x04c00000, 0x00800000),
+              'middleware': (0x05400000, 0x00400000),
+              'wlan': (0x05800000, 0x00400000),
+          }, ros
           print('[OK] d849n_cm manifest validated:', b['model'], b['compatibles'],
                 'kernel=0x%08x+%08x' % (b['def_kern_off'], b['def_kern_size']),
-                'ubi=0x%08x+%08x' % (b['def_ubi_off'], b['def_ubi_size']))
+                'ubi=0x%08x+%08x (196M ubiconcat)' % (b['def_ubi_off'], b['def_ubi_size']))
           PY
           if ! git diff --quiet || [ -n "$(git ls-files --others --exclude-standard)" ]; then
             git config user.name "github-actions[bot]"

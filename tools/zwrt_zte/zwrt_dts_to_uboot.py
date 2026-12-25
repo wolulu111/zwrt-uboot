@@ -66,6 +66,7 @@ BOARD_ORDER = [
     "hx5_9salite",
     # Skyworth 2m ZX279133 boards
     "d849n_cu",
+    "d849n_cm",
     "sk_d840l",
     "sk_d840n",
     "sk_d841n",
