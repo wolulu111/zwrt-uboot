@@ -28,8 +28,8 @@
  *              rollback to stock is wanted.
  *  - Ethernet: 1x 2.5GbE (Realtek RTL8226/RTL8221B C45 @ MDIO1 PHY 5 -> NPPT)
  *              3x 1GbE   (Internal GE PHY 0xb..0xd @ MDIO0 -> SMAC1..3)
- *  - Optical:  GN28L95 BOSA on &pon_i2c (gpio0.7/0.8), txp=gpio2.2,
- *              opsd=gpio2.1.
+ *  - Optical:  GN28L97 BOSA on &pon_i2c (gpio0.7/0.8), txp=gpio2.2 (active
+ *              low = TX power enable), opsd=gpio2.1 (GPIO_ACTIVE_HIGH).
  *  - Wi-Fi 6:  MediaTek MT7916AN dual-band DBDC over dual 1-lane PCIe
  *              (pcie0 + pcie1), next-branch native mt76 + WOE (zfp-woe-mtk)
  *              0-CPU offload; per-unit factory RF calibration EEPROM is
@@ -40,6 +40,10 @@
  * Board parameters from the real-device community port
  * nianqing126/sk-d849n-cm-zwrt, adapted to the native ZWRT wireless
  * packaging (kmod-mt7915e + kmod-mt7916-firmware + zte-wlan-caldata).
+ * LEDs and keys are taken verbatim from this unit's stock DTB
+ * (`leds_2` vid=2: 13 gpio LEDs incl. lan0=gpio4.2 and usb2=gpio2.3;
+ * `keys`: restore=gpio0.0, wps=gpio1.7, wlan=gpio1.6, all active low),
+ * keeping the 196M ubiconcat partition layout for the ZWRT image.
  */
 /dts-v1/;
 
@@ -77,6 +81,9 @@
 		};
 	};
 
+	/* Stock keys node (zxic,gpio-keys): restore=g0.0, wps=g1.7, wlan=g1.6,
+	 * all GPIO_ACTIVE_LOW; the stock reset code is 0x163 (KEY_RESTORE),
+	 * mapped to KEY_RESTART for mainline. */
 	keys {
 		compatible = "gpio-keys";
 
@@ -84,6 +91,20 @@
 			label = "reset";
 			gpios = <&gpio0 0 GPIO_ACTIVE_LOW>;
 			linux,code = <KEY_RESTART>;
+			debounce-interval = <60>;
+		};
+
+		button-wps {
+			label = "wps";
+			gpios = <&gpio1 7 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_WPS_BUTTON>;
+			debounce-interval = <60>;
+		};
+
+		button-wlan {
+			label = "wlan";
+			gpios = <&gpio1 6 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_WLAN>;
 			debounce-interval = <60>;
 		};
 	};
@@ -122,9 +143,15 @@
 			default-state = "off";
 		};
 
-		/* Front-panel LAN2..4 lamps are auto-discovered by the
-		 * board-agnostic /etc/board.d/01_leds via :lan2..:lan4 classdev
-		 * suffixes; LAN1's lamp is the RTL8221B PHY LED0 below. */
+		/* Front-panel LAN lamps follow stock leds_2 (vid=2):
+		 * led_lan0..3 = gpio4.2..gpio4.5 (all ACTIVE_LOW). */
+		led-lan1 {
+			function = "lan1";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio4 2 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
 		led-lan2 {
 			function = "lan2";
 			color = <LED_COLOR_ID_GREEN>;
@@ -166,6 +193,14 @@
 			gpios = <&gpio1 5 GPIO_ACTIVE_LOW>;
 			linux,default-trigger = "usbport";
 			trigger-sources = <&usb2_port1>, <&usb3_port1>;
+			default-state = "off";
+		};
+
+		/* Stock leds_2 also has led_usb2 = gpio2.3 (ACTIVE_LOW). */
+		led-usb2 {
+			function = LED_FUNCTION_USB;
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio2 3 GPIO_ACTIVE_LOW>;
 			default-state = "off";
 		};
 
