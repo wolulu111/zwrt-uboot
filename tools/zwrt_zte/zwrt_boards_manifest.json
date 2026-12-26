@@ -4975,7 +4975,7 @@
       ],
       "kconfig_sym": "ZWRT_BOARD_D849N_CM",
       "dts_file": "zx279133-skyworth-d849n-cm.dts",
-      "dts_sha256": "97a18de6535b75d39a936cc0220e144b731fedef562c6255c97e6762ccd31c38",
+      "dts_sha256": "3c4e0752e22645b9d95c85d770a8e77e88e0a80b67a063ce42639b9582e06812",
       "uboot_dts_stem": "zx279133-skyworth-d849n-cm-uboot",
       "model": "Skyworth SK-D849N CM",
       "compatibles": [
@@ -5072,6 +5072,13 @@
           "role": 3
         },
         {
+          "name": "lan1",
+          "gpio": 66,
+          "active_low": 1,
+          "default_on": 0,
+          "role": 9
+        },
+        {
           "name": "lan2",
           "gpio": 67,
           "active_low": 1,
@@ -5114,6 +5121,13 @@
           "role": 6
         },
         {
+          "name": "usb2",
+          "gpio": 35,
+          "active_low": 1,
+          "default_on": 0,
+          "role": 6
+        },
+        {
           "name": "phone",
           "gpio": 26,
           "active_low": 1,
@@ -5125,6 +5139,18 @@
         {
           "name": "reset",
           "gpio": 0,
+          "active_low": 1,
+          "source": "zwrt-dts"
+        },
+        {
+          "name": "wps",
+          "gpio": 23,
+          "active_low": 1,
+          "source": "zwrt-dts"
+        },
+        {
+          "name": "wlan",
+          "gpio": 22,
           "active_low": 1,
           "source": "zwrt-dts"
         }

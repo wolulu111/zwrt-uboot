@@ -68,10 +68,10 @@
 #define BOARD_SR_ROLE_BITS        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1
 #define BOARD_SR_NAMED_COUNT      0U
 #define BOARD_SR_NAMED_ITEMS      { "", 0, -1 }
-#define BOARD_GPIO_LED_COUNT      11U
-#define BOARD_GPIO_LED_ITEMS      { "power", 10U, 1U, 1U, 0 }, { "pon", 63U, 1U, 0U, 1 }, { "los", 9U, 1U, 0U, 2 }, { "net", 24U, 1U, 0U, 3 }, { "lan2", 67U, 1U, 0U, 10 }, { "lan3", 68U, 1U, 0U, 11 }, { "lan4", 69U, 1U, 0U, 12 }, { "wlan", 65U, 1U, 0U, 4 }, { "wps", 13U, 1U, 0U, 5 }, { "usb", 21U, 1U, 0U, 6 }, { "phone", 26U, 1U, 0U, 7 }
-#define BOARD_KEY_COUNT           1U
-#define BOARD_KEY_ITEMS           { "reset", 0U, 1U }
+#define BOARD_GPIO_LED_COUNT      13U
+#define BOARD_GPIO_LED_ITEMS      { "power", 10U, 1U, 1U, 0 }, { "pon", 63U, 1U, 0U, 1 }, { "los", 9U, 1U, 0U, 2 }, { "net", 24U, 1U, 0U, 3 }, { "lan1", 66U, 1U, 0U, 9 }, { "lan2", 67U, 1U, 0U, 10 }, { "lan3", 68U, 1U, 0U, 11 }, { "lan4", 69U, 1U, 0U, 12 }, { "wlan", 65U, 1U, 0U, 4 }, { "wps", 13U, 1U, 0U, 5 }, { "usb", 21U, 1U, 0U, 6 }, { "usb2", 35U, 1U, 0U, 6 }, { "phone", 26U, 1U, 0U, 7 }
+#define BOARD_KEY_COUNT           3U
+#define BOARD_KEY_ITEMS           { "reset", 0U, 1U }, { "wps", 23U, 1U }, { "wlan", 22U, 1U }
 #define BOARD_USER_PART_COUNT     3U
 #define BOARD_USER_PART_ITEMS     { "kernel", 0x02200000U, 0x02000000U, 0U }, { "ubiconcat0", 0x00200000U, 0x02000000U, 1U }, { "ubiconcat1", 0x05c00000U, 0x0a400000U, 1U }
 #define BOARD_RO_PART_COUNT       6U
