@@ -742,8 +742,8 @@ int zx_spifc_init(void)
 		g_info.flags    = matched->flags;
 	} else {
 		g_info.model    = "Unknown SPI-NAND";
-		g_info.size_mib = 256;
-		g_info.oob_size = 128;
+		g_info.size_mib = (SPINAND_PAGE_SIZE >= 4096U) ? 512 : 256;
+		g_info.oob_size = (SPINAND_PAGE_SIZE >= 4096U) ? 256 : 128;
 		g_info.planes   = 1;
 	}
 
@@ -1200,7 +1200,7 @@ static u32 zx_cfg_pool_probe_blks(u32 out_blks[3])
 {
 	u32 i, n = 0;
 
-#if BOARD_NAND_PAGE_SIZE != 2048U
+#if BOARD_NAND_PAGE_SIZE != 2048U && !(BOARD_NAND_PAGE_SIZE == 4096U && BOARD_MTD1_SIZE == 0x00300000U)
 	(void)out_blks; (void)i;
 	return 0;
 #endif
@@ -1605,7 +1605,7 @@ int zwpt_apply_preset(const char *preset_name)
 	next.seq = g_active_parts.seq + 1;
 
 #if ZWRT_USE_MTD1_CFG_POOL
-	if (!strcmp(preset_name, "unified-242m")) {
+	if (!strcmp(preset_name, "unified-242m") && BOARD_FENCE_START <= 0x00d00000U) {
 		if (fence_end <= 0x01d00000U || !zx_spifc_range_is_writable(0x00d00000U, fence_end - 0x00d00000U))
 			return -EROFS;
 		next.count = 2;
@@ -1615,7 +1615,7 @@ int zwpt_apply_preset(const char *preset_name)
 		strcpy(next.parts[1].name, "ubi");
 		next.parts[1].offset = 0x01d00000U;
 		next.parts[1].size   = fence_end - 0x01d00000U;
-	} else if (!strcmp(preset_name, "zwrt-full")) {
+	} else if (!strcmp(preset_name, "zwrt-full") && BOARD_FENCE_START <= 0x00d00000U) {
 		if (fence_end <= 0x01a00000U || !zx_spifc_range_is_writable(0x00d00000U, fence_end - 0x00d00000U))
 			return -EROFS;
 		next.count = 2;
@@ -1750,6 +1750,8 @@ noinline int zx_nand_raw_ctx_init(struct zx_raw_flash_ctx *ctx, u32 part_off, u3
 		return -ENOSPC;
 
 	eff_end = (part_off == ZWRT_DEF_KERN_OFF && part_sz == ZWRT_DEF_KERN_SIZE &&
+		   ZWRT_BOOTMETA_OFF > ZWRT_DEF_KERN_OFF &&
+		   ZWRT_BOOTMETA_OFF < (ZWRT_DEF_KERN_OFF + ZWRT_DEF_KERN_SIZE) &&
 		   len <= (ZWRT_BOOTMETA_OFF - ZWRT_DEF_KERN_OFF) && g_parts_custom) ?
 		  ZWRT_BOOTMETA_OFF : (part_off + part_sz);
 
@@ -3105,7 +3107,7 @@ int zx_ubi_find_volume_by_name(const char *part_name, const char *vol_name,
 /* --- Dual-Slot U-Boot Updater & Persistent LAN IP --- */
 static bool zx_verify_live_mtd1_slots_safe(u8 *pg_buf)
 {
-#if BOARD_NAND_PAGE_SIZE != 2048U
+#if BOARD_NAND_PAGE_SIZE != 2048U && !(BOARD_NAND_PAGE_SIZE == 4096U && BOARD_MTD1_SIZE == 0x00300000U)
 	(void)pg_buf;
 	printf("zwrt_slot: 4K-page mtd1 write unverified (RAM-only)\n");
 	return false;
@@ -3138,16 +3140,21 @@ static bool zx_verify_live_mtd1_slots_safe(u8 *pg_buf)
 		return false;
 #endif
 	}
-	for (i = 1; i <= 2; i++) {
-		u32 cand = i * SPINAND_BLK_SIZE;
-		if (zx_spifc_block_is_bad(i))
-			continue;
-		if (!zx_spifc_read_page_raw(cand / SPINAND_PAGE_SIZE, pg_buf, 0, 64, &ecc) && ecc != 2 &&
-		    (!memcmp(pg_buf + 0x10, "133s", 4) || !memcmp(pg_buf + 0x10, "132s", 4))) {
-			s2_off = cand;
-			s2_len = le32_to_cpup((const __le32 *)(pg_buf + 0x14));
-			s2_end = s2_off + 0x200U + s2_len;
-			break;
+	{
+		static const u32 s2_cands[3] = { 0x20000U, 0x40000U, 0x80000U };
+		for (i = 0; i < 3; i++) {
+			u32 cand = s2_cands[i];
+			if (cand >= UBOOT_SLOT_A_OFF)
+				continue;
+			if (zx_spifc_block_is_bad(cand / SPINAND_BLK_SIZE))
+				continue;
+			if (!zx_spifc_read_page_raw(cand / SPINAND_PAGE_SIZE, pg_buf, 0, 64, &ecc) && ecc != 2 &&
+			    (!memcmp(pg_buf + 0x10, "133s", 4) || !memcmp(pg_buf + 0x10, "132s", 4))) {
+				s2_off = cand;
+				s2_len = le32_to_cpup((const __le32 *)(pg_buf + 0x14));
+				s2_end = s2_off + 0x200U + s2_len;
+				break;
+			}
 		}
 	}
 #if BOARD_MTD1_SIZE == 0x00200000U
@@ -3215,10 +3222,12 @@ static bool zx_verify_live_mtd1_slots_safe(u8 *pg_buf)
 	}
 	for (i = 0; i < 2; i++) {
 		u32 s_pg = slot_offs[i] / SPINAND_PAGE_SIZE;
-		if (zx_spifc_block_is_bad(slot_offs[i] / SPINAND_BLK_SIZE) ||
-		    zx_spifc_block_is_bad((slot_offs[i] / SPINAND_BLK_SIZE) + 1U)) {
-			printf("zwrt_slot: slot %u has bad blk\n", i);
-			return false;
+		u32 s_blk = slot_offs[i] / SPINAND_BLK_SIZE, b;
+		for (b = 0; b < UBOOT_SLOT_BLKS; b++) {
+			if (zx_spifc_block_is_bad(s_blk + b)) {
+				printf("zwrt_slot: slot %u has bad blk\n", i);
+				return false;
+			}
 		}
 		if (zx_spifc_read_page_raw(s_pg, pg_buf, 0, SPINAND_PAGE_SIZE, &ecc) || ecc == 2) {
 			printf("zwrt_slot: slot %u hdr read err (ecc=%u)\n", i, ecc);
@@ -3297,7 +3306,7 @@ int zwrt_update_uboot_slots(const u8 *uimg, u32 len, u8 slot_mask)
 		g_slot_unlock_min_page = base_off / SPINAND_PAGE_SIZE;
 		g_slot_unlock_max_page = (base_off + UBOOT_SLOT_SIZE) / SPINAND_PAGE_SIZE;
 
-		for (b = 0; b < 2; b++) {
+		for (b = 0; b < UBOOT_SLOT_BLKS; b++) {
 			int eret;
 			if (zx_spifc_block_is_bad(base_blk + b)) {
 				printf("zwrt_slot: bad blk %u (slot %u)\n", base_blk + b, s);

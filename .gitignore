@@ -145,6 +145,7 @@ __pycache__
 
 # Build artifacts
 /out/
+/out_zwrt_zte/
 *.uimg
 *.ko
 .DS_Store

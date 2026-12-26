@@ -6,20 +6,24 @@
  * Clean-room GPL-2.0+ implementation. Zero runtime dependencies (static musl ELF):
  *   - Embeds the verified 256 KiB standalone ARM64 uImage at compile time.
  *   - Auto-discovers the boot/uboot MTD partition via /proc/mtd (no hardcoded mtd1).
- *   - Auto-aligns all 3 ZTE boot partition layouts:
+ *   - Auto-aligns all 4 ZTE boot partition layouts:
  *       * 3m      (3 MiB: Slot A 0x1c0000, Slot B 0x220000, Env 0x280000 128K, Cfg 0x2a0000)
+ *       * 3m-4k   (3 MiB 4K/256K: Slot A 0x1c0000, Slot B 0x200000, Env 0x280000 256K, Cfg 0x2c0000)
  *       * 2m-512k (2 MiB: Slot A 0x0e0000, Slot B 0x120000, Cfg 0x160000 128K, Env 0x180000 512K)
  *       * 2m      (2 MiB: Slot A 0x100000, Slot B 0x140000, Env 0x180000 128K, Cfg 0x1a0000)
  *   - Auto-detects stock Stage-2 `go` command availability (`go 81000000 wps` vs
- *     `bootm go wps`) and warns on `bootzpon`-locked stock firmwares.
+ *     `bootm go wps`) and supports mathematically verified 22-byte Stage-2 `bootzpon`
+ *     dispatch hook (`run o;bootzpon` + `o=run ub_a; run ub_b` + `bootdelay=3`) on
+ *     Stage-1 `K*1024` partial-verify boards (e.g. ZX279132 G100 / G7615V2).
  *   - Anti-brick fail-closed invariants:
  *       1. Board compatible & SoC family (`133s`/`132s`) mismatch refusal.
  *       2. Full-partition bad-block check (`MEMGETBADBLOCK`).
- *       3. Dynamic Stage-1/Stage-2 boundary verification (`last_used <= slot_a`).
+ *       3. Dynamic Stage-1/Stage-2 boundary verification (`last_used <= slot_a`) +
+ *          Stage-1 `K*1024` / `BTL#` & Stage-2 `ADRP+ADD` / `cmd_tbl_t` / `Elf64_Rela` proofs.
  *       4. Foreign-data collision guard in `[slot_a .. env_off)` & G76P/ZWPT pool preservation.
- *       5. Hard write-fence whitelist blocking any erase/write outside planned slots/env.
- *       6. Mandatory verified full backup before erase + power-fail-safe write order
- *          (`Slot B -> Slot A -> Env`) + per-block & full-partition read-back verification.
+ *       5. Hard write-fence whitelist (Blk 0 & `[0x40000..0x40800)` sig tail strictly immutable).
+ *       6. Mandatory verified full backup before erase + signal-shielded power-fail-safe order
+ *          (`Slot B -> Slot A -> Env [-> S2 Str -> S2 Ptr]`) + full read-back verification.
  */
 
 #define _GNU_SOURCE
@@ -28,6 +32,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -50,7 +55,9 @@
 #define MTD_WRITEABLE 0x400
 #endif
 
-#define ERASE_BLK_SIZE    0x020000U /* 128 KiB standard NAND eraseblock */
+#define ERASE_BLK_SIZE     0x020000U /* 128 KiB standard 2K-page NAND eraseblock */
+#define ERASE_BLK_SIZE_4K  0x040000U /* 256 KiB 4K-page NAND eraseblock (e.g. G100) */
+#define MAX_ERASE_BLK_SIZE ERASE_BLK_SIZE_4K
 #define SLOT_SIZE         0x040000U /* 256 KiB dual-slot uImage capacity */
 #define UIMG_MAGIC        0x27051956U
 #define UIMG_LOAD_ADDR    0x81000000U
@@ -94,6 +101,18 @@ static const struct layout_profile PROF_3M = {
 	.cfg_pool_size = 0x060000U,
 };
 
+static const struct layout_profile PROF_3M_4K = {
+	.name = "3m-4k",
+	.part_size = 0x300000U,
+	.slot_a = 0x1c0000U,
+	.guard1 = 0x200000U,
+	.slot_b = 0x200000U,
+	.guard2 = 0x240000U,
+	.env_scan_min = 0x240000U,
+	.cfg_pool_off = 0x2c0000U,
+	.cfg_pool_size = 0x040000U,
+};
+
 static const struct layout_profile PROF_2M = {
 	.name = "2m",
 	.part_size = 0x200000U,
@@ -123,6 +142,27 @@ struct env_kv {
 	char *val;
 };
 
+struct bootzpon_hook {
+	bool supported;
+	bool already_patched;
+	bool s1_verified;
+	const char *s1_desc;
+	char s1_sha256[65];
+	bool s1_btl_unlocked;
+	uint32_t s1_btl_off;
+	uint32_t s1_k1024_off;
+	bool s2_enc_prefix_ok;
+	uint32_t str_off;
+	uint32_t adrp_off;
+	uint32_t cmd_tbl_off;
+	uint32_t rela_off;
+	uint64_t orig_va;
+	uint64_t new_va;
+	uint32_t str_blk;
+	uint32_t ptr_blk;
+	char reject_reason[128];
+};
+
 struct boot_audit {
 	const struct layout_profile *prof;
 	uint32_t img_size;
@@ -137,6 +177,7 @@ struct boot_audit {
 	bool has_bootzpon;
 	bool has_go_cmd;
 	bool use_bootm_go;
+	struct bootzpon_hook bz;
 	uint32_t env_off;
 	uint32_t env_size;
 	uint32_t env_crc;
@@ -170,12 +211,16 @@ struct mtd_target {
 };
 
 struct write_fence {
+	uint32_t erasesize;
 	uint32_t slot_a;
 	uint32_t slot_b;
 	uint32_t env_off;
 	uint32_t env_size;
 	uint32_t cfg_off;
 	uint32_t cfg_size;
+	bool allow_bz_hook;
+	uint32_t bz_str_blk;
+	uint32_t bz_ptr_blk;
 };
 
 struct cli_opts {
@@ -190,6 +235,7 @@ struct cli_opts {
 	const char *ip_override;
 	bool force_board;
 	bool force_bootzpon;
+	bool no_patch_bootzpon;
 	bool force_bootm_go;
 	bool force_go_cmd;
 	bool do_reboot;
@@ -224,6 +270,27 @@ static void wr_le32(uint8_t *p, uint32_t v)
 	p[1] = (uint8_t)(v >> 8);
 	p[2] = (uint8_t)(v >> 16);
 	p[3] = (uint8_t)(v >> 24);
+}
+
+static uint64_t rd_le64(const uint8_t *p)
+{
+	return (uint64_t)rd_le32(p) | ((uint64_t)rd_le32(p + 4) << 32);
+}
+
+static void wr_le64(uint8_t *p, uint64_t v)
+{
+	wr_le32(p, (uint32_t)v);
+	wr_le32(p + 4, (uint32_t)(v >> 32));
+}
+
+static void set_flash_signal_shield(bool enable)
+{
+	sigset_t ss;
+	sigemptyset(&ss);
+	sigaddset(&ss, SIGINT);
+	sigaddset(&ss, SIGHUP);
+	sigaddset(&ss, SIGTERM);
+	sigprocmask(enable ? SIG_BLOCK : SIG_UNBLOCK, &ss, NULL);
 }
 
 static uint32_t g_crc32_tab[256];
@@ -610,6 +677,314 @@ static const uint8_t S1_K1024_INSNS[24] = {
 	0x61, 0xb2, 0x40, 0xb9, 0xe0, 0x03, 0x16, 0xaa,
 };
 
+struct known_s1_entry {
+	const char *sha256;
+	const char *desc;
+};
+
+static const struct known_s1_entry G_VERIFIED_S1[] = {
+	{
+		"dffb69461c41cc7b4ef498695cd189c76fd327f6c0869ba61efe2751a784a051",
+		"ZX279132 G100 / CT V2.0.0P1N50 [real-HW verified]"
+	},
+	{
+		"86666630bf292303f0f5907c6fcfe393290bbd7249d50cd19ddebdb12ddd972b",
+		"ZX279132 CU V2.0.5P1N11 [real-HW verified]"
+	},
+	{
+		"632615d84b7cbfaeba5ff63dcc64144a6364b0dac33ef1d71deb6fa2a609aaba",
+		"ZX279132 CMDC V2.0.0P1N5-2025 [real-HW verified]"
+	},
+	{
+		"e07a9da9fd8d4d0c194ae74f5822d093b0441f88aece9aa04442f45f17af0f8c",
+		"ZX279132 CMDC V2.0.0P1N5-2024 [real-HW verified]"
+	},
+};
+
+/* Encrypted Stage-2 header prefix [0x20080..0x200b0) shared by K=0x80 (128 KiB) builds */
+static const uint8_t G_S2_ENC_PREFIX[48] = {
+	0x96, 0x77, 0x33, 0xb8, 0x3f, 0xb3, 0x02, 0x20,
+	0xbb, 0xb2, 0xa7, 0x8a, 0xd0, 0x47, 0x9e, 0xb8,
+	0x6c, 0x1a, 0x80, 0x2c, 0x51, 0x0e, 0x1f, 0x71,
+	0xd2, 0x6a, 0x81, 0x71, 0xff, 0x4b, 0x4c, 0xd6,
+	0x2f, 0x7c, 0xcd, 0x5f, 0x01, 0xc8, 0x4c, 0xb0,
+	0x96, 0xe6, 0x7d, 0x90, 0x30, 0x2c, 0x20, 0x1c,
+};
+
+static const uint8_t BZ_PAT_STOCK[25] = {
+	'b','o','o','t','z','p','o','n', 0,0,0,0,0,0,0,0,
+	'B','o','o','t',' ','z','t','e',' '
+};
+
+static const uint8_t BZ_PAT_PATCHED[25] = {
+	'r','u','n',' ','o',';','b','o','o','t','z','p','o','n', 0, 0,
+	'b','o','o','t','z','p','o','n', 0
+};
+
+#define BZ_S2_CODE_OFF 0x20800U
+#define BZ_S2_BASE_VA  0x88000000ULL
+#define BZ_SIG_TAIL_END 0x40800U
+
+static int count_adrp_add_refs(const uint8_t *img, uint64_t target_va, uint32_t *first_off)
+{
+	int count = 0;
+	for (uint32_t off = BZ_S2_CODE_OFF; off + 8U <= 0x60000U; off += 4) {
+		uint32_t insn1 = rd_le32(img + off);
+		if ((insn1 & 0x9f000000U) != 0x90000000U)
+			continue;
+		uint32_t rd = insn1 & 0x1fU;
+		uint32_t immlo = (insn1 >> 29) & 0x3U;
+		uint32_t immhi = (insn1 >> 5) & 0x7ffffU;
+		int64_t imm = (int64_t)((immhi << 2) | immlo);
+		if (imm & (1LL << 20))
+			imm -= (1LL << 21);
+		uint64_t pc = BZ_S2_BASE_VA + (uint64_t)(off - BZ_S2_CODE_OFF);
+		uint64_t page = (pc & ~0xfffULL) + (uint64_t)(imm << 12);
+		if (page != (target_va & ~0xfffULL))
+			continue;
+		for (uint32_t k = 1; k <= 8 && off + 4U * k < 0x60000U; k++) {
+			uint32_t insn2 = rd_le32(img + off + 4U * k);
+			if ((insn2 & 0xffc00000U) == 0x91000000U) {
+				uint32_t rn = (insn2 >> 5) & 0x1fU;
+				uint32_t imm12 = (insn2 >> 10) & 0xfffU;
+				if (rn == rd && page + imm12 == target_va) {
+					if (count == 0 && first_off)
+						*first_off = off;
+					count++;
+					break;
+				}
+			}
+		}
+	}
+	return count;
+}
+
+static void audit_bootzpon_hook(const uint8_t *img, uint32_t img_size, struct boot_audit *a)
+{
+	struct bootzpon_hook *bz = &a->bz;
+	memset(bz, 0, sizeof(*bz));
+
+	if (img_size < 0x0a0000U || a->prof->part_size != 0x300000U ||
+	    a->s2_off != 0x20000U || strcmp(a->s1_magic, "132s") != 0 ||
+	    strcmp(a->s2_magic, "132s") != 0) {
+		snprintf(bz->reject_reason, sizeof(bz->reject_reason),
+			 "not a 3 MiB ZX279132 132s Stage-1/Stage-2 layout");
+		return;
+	}
+
+	/* 1. Stage-1 SHA-256 whitelist + K*1024 partial-verify proof */
+	sha256_hex(img, 0x20000U, bz->s1_sha256);
+	for (size_t i = 0; i < sizeof(G_VERIFIED_S1) / sizeof(G_VERIFIED_S1[0]); i++) {
+		if (strcmp(bz->s1_sha256, G_VERIFIED_S1[i].sha256) == 0) {
+			bz->s1_verified = true;
+			bz->s1_desc = G_VERIFIED_S1[i].desc;
+			break;
+		}
+	}
+	if ((rd_le32(img + 0x800U) & 0xfc000000U) != 0x14000000U ||
+	    (rd_le32(img + BZ_S2_CODE_OFF) & 0xfc000000U) != 0x14000000U) {
+		snprintf(bz->reject_reason, sizeof(bz->reject_reason),
+			 "Stage-1/Stage-2 ARM64 branch entry instruction mismatch");
+		return;
+	}
+	for (uint32_t off = 0x800U; off + sizeof(S1_K1024_INSNS) <= 0x1f800U; off += 4) {
+		if (memcmp(img + off, S1_K1024_INSNS, sizeof(S1_K1024_INSNS)) == 0) {
+			bz->s1_k1024_off = off;
+			break;
+		}
+	}
+	if (!bz->s1_k1024_off ||
+	    !mem_contains(img + 0x800U, 0x1f000U, "secure uboot", 12) ||
+	    !mem_contains(img + 0x800U, 0x1f000U, "backup header!!", 15)) {
+		snprintf(bz->reject_reason, sizeof(bz->reject_reason),
+			 "Stage-1 lacks verified K*1024 partial-verify logic");
+		return;
+	}
+	bz->s2_enc_prefix_ok = (memcmp(img + 0x20080U, G_S2_ENC_PREFIX,
+				       sizeof(G_S2_ENC_PREFIX)) == 0);
+
+	/* 2. Check Stage-1 BTL# TTL rescue lockFlag=0 (informational) */
+	uint32_t btl_str = 0;
+	for (uint32_t off = 0x800U; off + 6U <= 0x20000U; off++) {
+		if (memcmp(img + off, "BTL# ", 5) == 0) {
+			btl_str = off;
+			break;
+		}
+	}
+	if (btl_str) {
+		uint64_t btl_va = 0x00200000ULL + (uint64_t)btl_str;
+		for (uint32_t off = 0x804U; off + 12U <= 0x1f800U && !bz->s1_btl_unlocked; off += 4) {
+			uint32_t i1 = rd_le32(img + off);
+			if ((i1 & 0x9f00001fU) != 0x90000000U)
+				continue;
+			int64_t imm = (int64_t)((((i1 >> 5) & 0x7ffffU) << 2) | ((i1 >> 29) & 0x3U));
+			if (imm & (1LL << 20))
+				imm -= (1LL << 21);
+			uint64_t pc = 0x00200000ULL + (uint64_t)off;
+			uint64_t page = (pc & ~0xfffULL) + (uint64_t)(imm << 12);
+			if (page != (btl_va & ~0xfffULL))
+				continue;
+			for (uint32_t k = 1; k <= 3 && off + 4U * k < 0x1f800U; k++) {
+				uint32_t i2 = rd_le32(img + off + 4U * k);
+				if ((i2 & 0xffc003ffU) == 0x91000000U &&
+				    page + ((i2 >> 10) & 0xfffU) == btl_va) {
+					if ((rd_le32(img + off - 4U) & 0xffc003ffU) == 0x3900001fU) {
+						bz->s1_btl_unlocked = true;
+						bz->s1_btl_off = off - 4U;
+					}
+					break;
+				}
+			}
+		}
+	}
+
+	/* 3. Locate unique bootzpon dispatch site in [0x60000..0x7ff00) */
+	int stock_hits = 0, patched_hits = 0;
+	uint32_t found_off = 0;
+	for (uint32_t off = 0x60000U; off + 32U <= 0x80000U; off++) {
+		if (memcmp(img + off, BZ_PAT_STOCK, 24) == 0) {
+			found_off = off;
+			stock_hits++;
+		} else if (memcmp(img + off, BZ_PAT_PATCHED, 25) == 0) {
+			found_off = off;
+			patched_hits++;
+		}
+	}
+	if ((stock_hits + patched_hits) != 1) {
+		snprintf(bz->reject_reason, sizeof(bz->reject_reason),
+			 "expected 1 bootzpon site in [0x60000..0x80000), got stock=%d patched=%d",
+			 stock_hits, patched_hits);
+		return;
+	}
+	bz->already_patched = (patched_hits == 1);
+	bz->str_off = found_off;
+	bz->orig_va = BZ_S2_BASE_VA + (uint64_t)(found_off - BZ_S2_CODE_OFF);
+	bz->new_va  = bz->orig_va + 16ULL;
+
+	/* 4. Prove ADRP+ADD in [0x20800..0x60000): exactly 1 ref to orig_va, 0 to new_va */
+	int r0 = count_adrp_add_refs(img, bz->orig_va, &bz->adrp_off);
+	int r16 = count_adrp_add_refs(img, bz->new_va, NULL);
+	if (r0 != 1 || r16 != 0) {
+		snprintf(bz->reject_reason, sizeof(bz->reject_reason),
+			 "ADRP+ADD invariant failed (orig=%d new=%d)", r0, r16);
+		return;
+	}
+
+	/* 5. Prove u64 pointer refs in Stage-2 [0x20800..0xa0000) */
+	uint64_t expect_va = bz->already_patched ? bz->new_va : bz->orig_va;
+	uint32_t hits[8];
+	int nhits = 0, orig_left = 0;
+	for (uint32_t off = BZ_S2_CODE_OFF; off + 8U <= 0xa0000U; off += 8) {
+		uint64_t v = rd_le64(img + off);
+		if (v == expect_va) {
+			if (nhits < 8)
+				hits[nhits] = off;
+			nhits++;
+		}
+		if (bz->already_patched && v == bz->orig_va)
+			orig_left++;
+	}
+	uint32_t cmd_off = 0, rela_off = 0;
+	if (!bz->already_patched) {
+		if (nhits != 2 || hits[0] < 0x80000U || hits[1] < 0x80000U || hits[1] < 16U) {
+			snprintf(bz->reject_reason, sizeof(bz->reject_reason),
+				 "stock u64 VA ref invariant failed (nhits=%d)", nhits);
+			return;
+		}
+		cmd_off = hits[0];
+		rela_off = hits[1];
+	} else {
+		if (orig_left != 0 || nhits != 4 || hits[0] < 0x80000U ||
+		    hits[1] != hits[0] + 24U || hits[2] < 0x80000U || hits[2] < 16U) {
+			snprintf(bz->reject_reason, sizeof(bz->reject_reason),
+				 "patched u64 VA ref invariant failed (nhits=%d orig_left=%d)",
+				 nhits, orig_left);
+			return;
+		}
+		cmd_off = hits[0];
+		rela_off = hits[2];
+		uint64_t usage_va = BZ_S2_BASE_VA + (uint64_t)(hits[1] - BZ_S2_CODE_OFF);
+		if (rd_le64(img + hits[3] - 16) != usage_va ||
+		    rd_le64(img + hits[3] - 8) != 0x403ULL) {
+			snprintf(bz->reject_reason, sizeof(bz->reject_reason),
+				 "patched usage Elf64_Rela invariant failed");
+			return;
+		}
+	}
+	uint64_t cmd_va = BZ_S2_BASE_VA + (uint64_t)(cmd_off - BZ_S2_CODE_OFF);
+	if (rd_le64(img + cmd_off + 8) != 2ULL ||
+	    rd_le64(img + rela_off - 16) != cmd_va ||
+	    rd_le64(img + rela_off - 8) != 0x403ULL ||
+	    rd_le64(img + rela_off) != expect_va) {
+		snprintf(bz->reject_reason, sizeof(bz->reject_reason),
+			 "cmd_tbl_t / Elf64_Rela proof failed @0x%06x/0x%06x",
+			 cmd_off, rela_off);
+		return;
+	}
+	bz->cmd_tbl_off = cmd_off;
+	bz->rela_off = rela_off;
+
+	/* 6. Verify required Stage-2 commands exist */
+	static const char *const req_cmds[] = {
+		"nand", "bootm", "dcache", "icache", "go", "run"
+	};
+	for (size_t i = 0; i < sizeof(req_cmds) / sizeof(req_cmds[0]); i++) {
+		size_t slen = strlen(req_cmds[i]) + 1;
+		if (!mem_contains(img + BZ_S2_CODE_OFF, 0xa0000U - BZ_S2_CODE_OFF,
+				  req_cmds[i], slen)) {
+			snprintf(bz->reject_reason, sizeof(bz->reject_reason),
+				 "required Stage-2 command '%s' missing", req_cmds[i]);
+			return;
+		}
+	}
+
+	/* 7. Geometry-aware block alignment & Stage-1 immutable zone guard */
+	uint32_t eb = (a->prof == &PROF_3M_4K) ? ERASE_BLK_SIZE_4K : ERASE_BLK_SIZE;
+	bz->str_blk = bz->str_off & ~(eb - 1U);
+	bz->ptr_blk = bz->cmd_tbl_off & ~(eb - 1U);
+	if (bz->str_blk < eb || bz->str_off < BZ_SIG_TAIL_END ||
+	    bz->str_off + 25U > bz->str_blk + eb ||
+	    bz->ptr_blk < 0x80000U || bz->ptr_blk == bz->str_blk ||
+	    bz->rela_off + 8U > bz->ptr_blk + eb ||
+	    bz->ptr_blk + eb > a->prof->slot_a) {
+		snprintf(bz->reject_reason, sizeof(bz->reject_reason),
+			 "hook block bounds violated (str_blk=0x%x ptr_blk=0x%x eb=0x%x)",
+			 bz->str_blk, bz->ptr_blk, eb);
+		return;
+	}
+
+	bz->supported = true;
+}
+
+static void apply_bootzpon_hook(uint8_t *want_img, const struct bootzpon_hook *bz)
+{
+	memcpy(want_img + bz->str_off, BZ_PAT_PATCHED, sizeof(BZ_PAT_PATCHED));
+	wr_le64(want_img + bz->cmd_tbl_off, bz->new_va);
+	wr_le64(want_img + bz->rela_off, bz->new_va);
+}
+
+static void revert_bootzpon_hook(uint8_t *want_img, const struct bootzpon_hook *bz)
+{
+	memcpy(want_img + bz->str_off, BZ_PAT_STOCK, sizeof(BZ_PAT_STOCK));
+	wr_le64(want_img + bz->cmd_tbl_off, bz->orig_va);
+	wr_le64(want_img + bz->rela_off, bz->orig_va);
+}
+
+static bool diff_only_in_bz_hook(const uint8_t *a, const uint8_t *b, uint32_t limit,
+				 const struct bootzpon_hook *bz)
+{
+	for (uint32_t i = 0; i < limit; i++) {
+		if (a[i] == b[i])
+			continue;
+		bool ok = (i >= bz->str_off && i < bz->str_off + sizeof(BZ_PAT_PATCHED)) ||
+			  (i >= bz->cmd_tbl_off && i < bz->cmd_tbl_off + 8U) ||
+			  (i >= bz->rela_off && i < bz->rela_off + 8U);
+		if (!ok)
+			return false;
+	}
+	return true;
+}
+
 static bool parse_env_blob(const uint8_t *blob, uint32_t env_sz,
 			   struct boot_audit *a)
 {
@@ -721,9 +1096,13 @@ static int audit_boot_image(const uint8_t *img, uint32_t img_size,
 	if (a->prof == &PROF_2M && found_env &&
 	    a->env_off == 0x180000U && a->env_size == 0x80000U) {
 		a->prof = &PROF_2M_512K;
+	} else if (a->prof == &PROF_3M && found_env &&
+		   a->env_off == 0x280000U && a->env_size == 0x40000U) {
+		a->prof = &PROF_3M_4K;
 	}
 
-	uint32_t min_env = a->prof->guard2 + ((a->prof == &PROF_3M) ? ERASE_BLK_SIZE : 0U);
+	uint32_t min_env = a->prof->guard2 + ((a->prof == &PROF_3M) ? ERASE_BLK_SIZE :
+					      (a->prof == &PROF_3M_4K) ? ERASE_BLK_SIZE_4K : 0U);
 	if (!found_env || a->env_off < min_env) {
 		fprintf(stderr, "FAIL-CLOSED: No valid CRC32-verified Stage-2 U-Boot env "
 				"found at >= 0x%06x\n", min_env);
@@ -821,6 +1200,8 @@ static int audit_boot_image(const uint8_t *img, uint32_t img_size,
 				   S1_K1024_INSNS, sizeof(S1_K1024_INSNS));
 	a->has_bootzpon = mem_contains(img + a->s2_off, slot_a - a->s2_off,
 				       "bootzpon\0", 9);
+	if (a->has_bootzpon)
+		audit_bootzpon_hook(img, img_size, a);
 	bool s2_plaintext = mem_contains(img + a->s2_off, slot_a - a->s2_off,
 					 "bootm\0", 6) ||
 			    mem_contains(img + a->s2_off, slot_a - a->s2_off,
@@ -890,15 +1271,20 @@ static int audit_boot_image(const uint8_t *img, uint32_t img_size,
 	return 0;
 }
 
-static bool is_chainload_key(const char *k)
+static bool is_chainload_key(const char *k, bool bz_mode)
 {
-	return strcmp(k, "ub_ra") == 0 || strcmp(k, "ub_rb") == 0 ||
-	       strcmp(k, "ub_ma") == 0 || strcmp(k, "ub_mb") == 0 ||
-	       strcmp(k, "ub_v") == 0 || strcmp(k, "ub_l") == 0 ||
-	       strcmp(k, "ub_go") == 0 || strcmp(k, "ub_a") == 0 ||
-	       strcmp(k, "ub_b") == 0 || strcmp(k, "ub_am") == 0 ||
-	       strcmp(k, "ub_bm") == 0 || strcmp(k, "ub_boot") == 0 ||
-	       strcmp(k, "bootcmd") == 0;
+	if (strcmp(k, "ub_ra") == 0 || strcmp(k, "ub_rb") == 0 ||
+	    strcmp(k, "ub_ma") == 0 || strcmp(k, "ub_mb") == 0 ||
+	    strcmp(k, "ub_v") == 0 || strcmp(k, "ub_l") == 0 ||
+	    strcmp(k, "ub_go") == 0 || strcmp(k, "ub_a") == 0 ||
+	    strcmp(k, "ub_b") == 0 || strcmp(k, "ub_am") == 0 ||
+	    strcmp(k, "ub_bm") == 0 || strcmp(k, "ub_boot") == 0 ||
+	    strcmp(k, "o") == 0)
+		return true;
+	if (bz_mode)
+		return strcmp(k, "bootdelay") == 0 ||
+		       strcmp(k, "ub_orig_bootdelay") == 0;
+	return strcmp(k, "bootcmd") == 0;
 }
 
 static const char *find_env_val(const struct boot_audit *a, const char *key)
@@ -955,7 +1341,7 @@ static int append_kv(uint8_t *payload, size_t max_len, size_t *pos,
 }
 
 static int build_chainload_env(const struct boot_audit *a, const struct cli_opts *opt,
-			       uint8_t *out_env)
+			       bool use_bz_hook, uint8_t *out_env)
 {
 	uint32_t env_sz = a->env_size;
 	size_t max_payload = env_sz - 4;
@@ -964,6 +1350,8 @@ static int build_chainload_env(const struct boot_audit *a, const struct cli_opts
 
 	const char *orig_bootcmd = find_env_val(a, "bootcmd");
 	const char *saved_orig = find_env_val(a, "ub_orig_bootcmd");
+	const char *orig_delay = find_env_val(a, "bootdelay");
+	const char *saved_delay = find_env_val(a, "ub_orig_bootdelay");
 	const char *mtdids = find_env_val(a, "mtdids");
 	const char *verinfo = find_env_val(a, "versioninfo");
 	const char *to_save_orig = NULL;
@@ -972,6 +1360,12 @@ static int build_chainload_env(const struct boot_audit *a, const struct cli_opts
 	} else if (orig_bootcmd && strncmp(orig_bootcmd, "run ub_boot;", 12) != 0) {
 		to_save_orig = orig_bootcmd;
 	}
+
+	const char *to_save_delay = NULL;
+	if (saved_delay && saved_delay[0])
+		to_save_delay = saved_delay;
+	else if (orig_delay && orig_delay[0] && strcmp(orig_delay, "3") != 0)
+		to_save_delay = orig_delay;
 
 	bool prefer_mtd = (to_save_orig && strstr(to_save_orig, "mtd read") != NULL) ||
 			  (mtdids && strstr(mtdids, "spi-nand") != NULL) ||
@@ -982,9 +1376,15 @@ static int build_chainload_env(const struct boot_audit *a, const struct cli_opts
 
 	size_t pos = 0;
 	for (size_t i = 0; i < a->env_count; i++) {
-		if (is_chainload_key(a->env[i].key) ||
+		if (is_chainload_key(a->env[i].key, use_bz_hook) ||
 		    strcmp(a->env[i].key, "ub_orig_bootcmd") == 0)
 			continue;
+		if (use_bz_hook && strcmp(a->env[i].key, "bootcmd") == 0 &&
+		    strncmp(a->env[i].val, "run ub_boot;", 12) == 0 && to_save_orig) {
+			if (append_kv(payload, max_payload, &pos, "bootcmd", to_save_orig) != 0)
+				return -ENOSPC;
+			continue;
+		}
 		if (append_kv(payload, max_payload, &pos, a->env[i].key, a->env[i].val) != 0)
 			return -ENOSPC;
 	}
@@ -998,6 +1398,37 @@ static int build_chainload_env(const struct boot_audit *a, const struct cli_opts
 		 mtd_part, a->prof->slot_a, SLOT_SIZE);
 	snprintf(ub_mb, sizeof(ub_mb), "mtd read %s 0x89200000 0x%x 0x%x",
 		 mtd_part, a->prof->slot_b, SLOT_SIZE);
+
+	if (use_bz_hook) {
+		if (opt->force_bootm_go)
+			snprintf(ub_go, sizeof(ub_go), "dcache flush; icache flush; bootm go wps");
+		else
+			snprintf(ub_go, sizeof(ub_go), "dcache flush; icache flush; go 81000000 wps");
+
+		const char *bz_pairs[][2] = {
+			{ "bootdelay", "3" },
+			{ "ub_ra", ub_ra },
+			{ "ub_rb", ub_rb },
+			{ "ub_v", "bootm start 89200000" },
+			{ "ub_l", "bootm loados" },
+			{ "ub_go", ub_go },
+			{ "ub_a", "run ub_ra ub_v ub_l ub_go" },
+			{ "ub_b", "run ub_rb ub_v ub_l ub_go" },
+			{ "o", "run ub_a; run ub_b" },
+		};
+		for (size_t i = 0; i < sizeof(bz_pairs) / sizeof(bz_pairs[0]); i++) {
+			if (append_kv(payload, max_payload, &pos, bz_pairs[i][0], bz_pairs[i][1]) != 0)
+				return -ENOSPC;
+		}
+		if (to_save_delay) {
+			if (append_kv(payload, max_payload, &pos, "ub_orig_bootdelay", to_save_delay) != 0)
+				return -ENOSPC;
+		}
+		payload[pos] = '\0';
+		uint32_t crc = calc_crc32(payload, max_payload);
+		wr_le32(out_env, crc);
+		return 0;
+	}
 
 	if (opt->force_bootm_go || a->use_bootm_go) {
 		snprintf(ub_go, sizeof(ub_go), "dcache flush; icache flush; bootm go wps");
@@ -1061,22 +1492,36 @@ static int build_uninstall_env(const struct boot_audit *a, uint8_t *out_env)
 
 	const char *orig = find_env_val(a, "ub_orig_bootcmd");
 	const char *cur = find_env_val(a, "bootcmd");
+	const char *orig_delay = find_env_val(a, "ub_orig_bootdelay");
+	bool had_prefixed_bootcmd = (orig && orig[0]) ||
+				    (cur && strncmp(cur, "run ub_boot;", 12) == 0);
 	const char *restored = "run nandboot;zxboot";
 	if (orig && orig[0])
 		restored = orig;
 	else if (cur && strncmp(cur, "run ub_boot;", 12) == 0 && cur[12] != '\0')
 		restored = cur + 12;
+	else if (cur && cur[0])
+		restored = cur;
 
 	size_t pos = 0;
 	for (size_t i = 0; i < a->env_count; i++) {
-		if (is_chainload_key(a->env[i].key) ||
-		    strcmp(a->env[i].key, "ub_orig_bootcmd") == 0)
+		if (is_chainload_key(a->env[i].key, false) ||
+		    strcmp(a->env[i].key, "ub_orig_bootcmd") == 0 ||
+		    strcmp(a->env[i].key, "ub_orig_bootdelay") == 0)
+			continue;
+		if (orig_delay && orig_delay[0] && strcmp(a->env[i].key, "bootdelay") == 0)
 			continue;
 		if (append_kv(payload, max_payload, &pos, a->env[i].key, a->env[i].val) != 0)
 			return -ENOSPC;
 	}
-	if (append_kv(payload, max_payload, &pos, "bootcmd", restored) != 0)
-		return -ENOSPC;
+	if (orig_delay && orig_delay[0]) {
+		if (append_kv(payload, max_payload, &pos, "bootdelay", orig_delay) != 0)
+			return -ENOSPC;
+	}
+	if (had_prefixed_bootcmd || (cur && cur[0])) {
+		if (append_kv(payload, max_payload, &pos, "bootcmd", restored) != 0)
+			return -ENOSPC;
+	}
 	payload[pos] = '\0';
 	uint32_t crc = calc_crc32(payload, max_payload);
 	wr_le32(out_env, crc);
@@ -1182,7 +1627,7 @@ static int discover_mtd_device(const struct cli_opts *opt, struct mtd_target *t)
 				   dev, &sz, &esz, name) == 4) {
 				if (is_boot_part_name(name) &&
 				    (sz == 0x200000U || sz == 0x300000U) &&
-				    esz == ERASE_BLK_SIZE) {
+				    (esz == ERASE_BLK_SIZE || esz == ERASE_BLK_SIZE_4K)) {
 					snprintf(t->dev_path, sizeof(t->dev_path), "/dev/%s", dev);
 					snprintf(t->part_name, sizeof(t->part_name), "%s", name);
 					found = true;
@@ -1218,7 +1663,7 @@ static int discover_mtd_device(const struct cli_opts *opt, struct mtd_target *t)
 	t->writable = (mi.flags & MTD_WRITEABLE) != 0;
 
 	if ((t->size != 0x200000U && t->size != 0x300000U) ||
-	    t->erasesize != ERASE_BLK_SIZE ||
+	    (t->erasesize != ERASE_BLK_SIZE && t->erasesize != ERASE_BLK_SIZE_4K) ||
 	    t->writesize == 0 || (t->erasesize % t->writesize) != 0) {
 		fprintf(stderr, "FAIL-CLOSED: Unexpected MTD geometry on %s "
 				"(size=0x%x erase=0x%x page=0x%x)\n",
@@ -1254,15 +1699,24 @@ static int discover_mtd_device(const struct cli_opts *opt, struct mtd_target *t)
 
 static bool is_block_in_write_fence(uint32_t blk_off, const struct write_fence *f)
 {
-	if ((blk_off & (ERASE_BLK_SIZE - 1U)) != 0)
+	uint32_t eb = f->erasesize ? f->erasesize : ERASE_BLK_SIZE;
+
+	if ((blk_off & (eb - 1U)) != 0)
 		return false;
-	/* Never allow writing into Stage-1 / Stage-2 */
-	if (blk_off < f->slot_a)
+	/* Never allow writing into Block 0 (Stage-1 SPL / RSA header) */
+	if (blk_off < eb)
 		return false;
 	/* Never allow writing into G76P / ZWPT cfg pool */
 	if (f->cfg_size > 0 &&
 	    blk_off >= f->cfg_off && blk_off < f->cfg_off + f->cfg_size)
 		return false;
+	/* Stage-2 bootzpon dispatch blocks only when explicitly proven & armed */
+	if (blk_off < f->slot_a) {
+		if (f->allow_bz_hook &&
+		    (blk_off == f->bz_str_blk || blk_off == f->bz_ptr_blk))
+			return true;
+		return false;
+	}
 	/* Only allow Slot A, Slot B, or Env */
 	if (blk_off >= f->slot_a && blk_off < f->slot_a + SLOT_SIZE)
 		return true;
@@ -1278,28 +1732,31 @@ static int program_region_checked(int fd, const struct mtd_target *t,
 				  uint8_t *cur_img, const uint8_t *want_img,
 				  uint32_t off, uint32_t len, const char *label)
 {
-	if ((off & (ERASE_BLK_SIZE - 1U)) != 0 || (len & (ERASE_BLK_SIZE - 1U)) != 0) {
-		fprintf(stderr, "FAIL-CLOSED: Unaligned region %s [0x%06x..+0x%x)\n",
-			label, off, len);
+	uint32_t eb = t->erasesize;
+
+	if ((eb != ERASE_BLK_SIZE && eb != ERASE_BLK_SIZE_4K) ||
+	    (off & (eb - 1U)) != 0 || (len & (eb - 1U)) != 0) {
+		fprintf(stderr, "FAIL-CLOSED: Unaligned region %s [0x%06x..+0x%x) (eb=0x%x)\n",
+			label, off, len, eb);
 		return -EINVAL;
 	}
 
-	uint8_t rb[ERASE_BLK_SIZE];
+	static uint8_t rb[MAX_ERASE_BLK_SIZE];
 	uint32_t written_blks = 0, skipped_blks = 0;
 
-	for (uint32_t blk = off; blk < off + len; blk += ERASE_BLK_SIZE) {
+	for (uint32_t blk = off; blk < off + len; blk += eb) {
 		if (!is_block_in_write_fence(blk, fence)) {
 			fprintf(stderr, "FAIL-CLOSED: Write-fence blocked erase/write "
 					"@ 0x%06x (%s)!\n", blk, label);
 			return -EPERM;
 		}
-		if (memcmp(cur_img + blk, want_img + blk, ERASE_BLK_SIZE) == 0) {
+		if (memcmp(cur_img + blk, want_img + blk, eb) == 0) {
 			skipped_blks++;
 			continue;
 		}
 
 		if (t->is_sim) {
-			memcpy(cur_img + blk, want_img + blk, ERASE_BLK_SIZE);
+			memcpy(cur_img + blk, want_img + blk, eb);
 			written_blks++;
 			continue;
 		}
@@ -1307,7 +1764,7 @@ static int program_region_checked(int fd, const struct mtd_target *t,
 #ifdef __linux__
 		struct erase_info_user ei;
 		ei.start = blk;
-		ei.length = ERASE_BLK_SIZE;
+		ei.length = eb;
 		if (ioctl(fd, MEMERASE, &ei) != 0) {
 			fprintf(stderr, "ERROR: MEMERASE failed @ 0x%06x (%s): %s\n",
 				blk, label, strerror(errno));
@@ -1315,7 +1772,7 @@ static int program_region_checked(int fd, const struct mtd_target *t,
 		}
 
 		/* Skip programming all-0xFF pages (clean NAND blank state) */
-		for (uint32_t p = 0; p < ERASE_BLK_SIZE; p += t->writesize) {
+		for (uint32_t p = 0; p < eb; p += t->writesize) {
 			if (is_all_ff(want_img + blk + p, t->writesize))
 				continue;
 			if (lseek(fd, (off_t)(blk + p), SEEK_SET) != (off_t)(blk + p))
@@ -1333,18 +1790,18 @@ static int program_region_checked(int fd, const struct mtd_target *t,
 		/* Immediate block read-back verification */
 		if (lseek(fd, (off_t)blk, SEEK_SET) != (off_t)blk)
 			return -errno;
-		int rret = read_full_fd(fd, rb, ERASE_BLK_SIZE);
+		int rret = read_full_fd(fd, rb, eb);
 		if (rret != 0) {
 			fprintf(stderr, "ERROR: Read-back failed @ 0x%06x (%s): %s\n",
 				blk, label, strerror(-rret));
 			return rret;
 		}
-		if (memcmp(rb, want_img + blk, ERASE_BLK_SIZE) != 0) {
+		if (memcmp(rb, want_img + blk, eb) != 0) {
 			fprintf(stderr, "ERROR: Read-back VERIFY MISMATCH @ 0x%06x (%s)!\n",
 				blk, label);
 			return -EIO;
 		}
-		memcpy(cur_img + blk, rb, ERASE_BLK_SIZE);
+		memcpy(cur_img + blk, rb, eb);
 		written_blks++;
 #else
 		(void)fd;
@@ -1394,7 +1851,8 @@ static void print_usage(const char *prog)
 	printf("  --reboot                 Reboot automatically after 100%% verified --flash\n");
 	printf("  --bootm-go / --go-cmd    Force chainload jump command (default: auto-detect)\n");
 	printf("  --force-board            Bypass /proc/device-tree/compatible mismatch guard\n");
-	printf("  --force-bootzpon         Proceed even if stock Stage-2 contains bootzpon\n");
+	printf("  --force-bootzpon         Confirm Stage-2 bootzpon hook on unseen Stage-1 (or env-only with --no-patch-bootzpon)\n");
+	printf("  --no-patch-bootzpon      Disable automatic 22B Stage-2 bootzpon dispatch hook\n");
 	printf("  --sim-file <dump.bin>    Offline simulation against a boot partition dump\n");
 	printf("  --sim-out <out.bin>      Write simulated resulting image (with --sim-file)\n");
 	printf("  -h, --help               Show this help\n");
@@ -1446,6 +1904,8 @@ static int parse_args(int argc, char **argv, struct cli_opts *opt)
 			opt->force_board = true;
 		} else if (strcmp(a, "--force-bootzpon") == 0) {
 			opt->force_bootzpon = true;
+		} else if (strcmp(a, "--no-patch-bootzpon") == 0) {
+			opt->no_patch_bootzpon = true;
 		} else if (strcmp(a, "--bootm-go") == 0) {
 			opt->force_bootm_go = true;
 		} else if (strcmp(a, "--go-cmd") == 0) {
@@ -1550,6 +2010,18 @@ int main(int argc, char **argv)
 	if (audit_boot_image(cur_img, target.size, &opt, &audit) != 0)
 		goto fail;
 
+	if (target.is_sim && audit.prof == &PROF_3M_4K) {
+		target.erasesize = ERASE_BLK_SIZE_4K;
+		target.writesize = 4096U;
+	}
+	if (!target.is_sim &&
+	    ((target.erasesize == ERASE_BLK_SIZE_4K) != (audit.prof == &PROF_3M_4K))) {
+		fprintf(stderr, "FAIL-CLOSED: Eraseblock 0x%x does not match layout '%s'!\n",
+			target.erasesize, audit.prof->name);
+		free_audit_env(&audit);
+		goto fail;
+	}
+
 	char cur_sha[65];
 	sha256_hex(cur_img, target.size, cur_sha);
 
@@ -1581,8 +2053,23 @@ int main(int argc, char **argv)
 	printf("Cur SHA256 : %s\n", cur_sha);
 
 	if (audit.has_bootzpon) {
-		printf("WARNING    : Stock Stage-2 contains 'bootzpon'; stock bootcmd may be "
-		       "intercepted before running ub_boot!\n");
+		if (audit.bz.supported) {
+			printf("Bootzpon   : VERIFIED 22B dispatch hook (%s) | S1=%s (k1024@0x%05x, BTL#=%s, s2_hdr=%s)\n",
+			       audit.bz.already_patched ? "already-patched" : "stock-ready",
+			       audit.bz.s1_verified ? audit.bz.s1_desc : "unseen-auto-audited",
+			       audit.bz.s1_k1024_off,
+			       audit.bz.s1_btl_unlocked ? "UNLOCKED" : "locked/unknown",
+			       audit.bz.s2_enc_prefix_ok ? "K=0x80-MATCH" : "DIFFERENT");
+			printf("             str@0x%06x(blk 0x%06x), cmd@0x%06x+rela@0x%06x(blk 0x%06x), "
+			       "VA 0x%llx->0x%llx (Blk0 & sig-tail<0x40800 untouched)\n",
+			       audit.bz.str_off, audit.bz.str_blk,
+			       audit.bz.cmd_tbl_off, audit.bz.rela_off, audit.bz.ptr_blk,
+			       (unsigned long long)audit.bz.orig_va,
+			       (unsigned long long)audit.bz.new_va);
+		} else {
+			printf("WARNING    : Stock Stage-2 contains 'bootzpon' and hook proof failed (%s)!\n",
+			       audit.bz.reject_reason);
+		}
 	}
 
 	if (target.bad_blocks > 0) {
@@ -1594,11 +2081,16 @@ int main(int argc, char **argv)
 
 	/* Build target image according to requested action */
 	memcpy(want_img, cur_img, target.size);
+	bool use_bz_hook = false;
 
 	if (opt.action == ACT_CHECK) {
 		printf("\n[CHECK PASS] Audit succeeded cleanly (read-only mode, 0 bytes written).\n");
 		if (!target.writable)
 			print_ro_guidance(&target, argv[0]);
+		else if (audit.has_bootzpon && audit.bz.supported &&
+			 (audit.bz.s1_verified || audit.bz.s2_enc_prefix_ok))
+			printf("Ready to install (auto 22B bootzpon hook + env o/ub_a/ub_b/bootdelay=3): "
+			       "run `%s --flash --reboot`.\n", argv[0]);
 		else
 			printf("Ready to install: run `%s --flash`.\n", argv[0]);
 		free_audit_env(&audit);
@@ -1609,15 +2101,35 @@ int main(int argc, char **argv)
 	}
 
 	if (opt.action == ACT_FLASH || opt.action == ACT_EXPORT_STITCHED) {
-		if (audit.has_bootzpon && !opt.force_bootzpon) {
-			fprintf(stderr, "FAIL-CLOSED: Stock Stage-2 has 'bootzpon' "
-					"(pass --force-bootzpon if you verified env bootcmd works).\n");
-			free_audit_env(&audit);
-			goto fail;
+		if (audit.has_bootzpon) {
+			if (opt.no_patch_bootzpon) {
+				if (!opt.force_bootzpon) {
+					fprintf(stderr, "FAIL-CLOSED: --no-patch-bootzpon on a 'bootzpon' Stage-2 "
+							"requires --force-bootzpon.\n");
+					free_audit_env(&audit);
+					goto fail;
+				}
+			} else if (audit.bz.supported) {
+				if (!audit.bz.s1_verified && !audit.bz.s2_enc_prefix_ok && !opt.force_bootzpon) {
+					fprintf(stderr, "FAIL-CLOSED: Unseen Stage-1 (%.16s...) and unseen S2 enc header; "
+							"back up MTD first then pass --force-bootzpon to confirm.\n",
+						audit.bz.s1_sha256);
+					free_audit_env(&audit);
+					goto fail;
+				}
+				use_bz_hook = true;
+			} else if (!opt.force_bootzpon) {
+				fprintf(stderr, "FAIL-CLOSED: Stock Stage-2 has 'bootzpon' and hook proof failed (%s).\n",
+					audit.bz.reject_reason);
+				free_audit_env(&audit);
+				goto fail;
+			}
 		}
 		memcpy(want_img + audit.prof->slot_a, slot_uimg, SLOT_SIZE);
 		memcpy(want_img + audit.prof->slot_b, slot_uimg, SLOT_SIZE);
-		if (build_chainload_env(&audit, &opt, want_img + audit.env_off) != 0) {
+		if (use_bz_hook)
+			apply_bootzpon_hook(want_img, &audit.bz);
+		if (build_chainload_env(&audit, &opt, use_bz_hook, want_img + audit.env_off) != 0) {
 			fprintf(stderr, "ERROR: U-Boot environment overflow!\n");
 			free_audit_env(&audit);
 			goto fail;
@@ -1625,6 +2137,10 @@ int main(int argc, char **argv)
 	} else if (opt.action == ACT_UNINSTALL) {
 		memset(want_img + audit.prof->slot_a, 0xff, SLOT_SIZE);
 		memset(want_img + audit.prof->slot_b, 0xff, SLOT_SIZE);
+		if (audit.has_bootzpon && audit.bz.supported && audit.bz.already_patched) {
+			use_bz_hook = true;
+			revert_bootzpon_hook(want_img, &audit.bz);
+		}
 		if (build_uninstall_env(&audit, want_img + audit.env_off) != 0) {
 			fprintf(stderr, "ERROR: Failed to build restored U-Boot environment!\n");
 			free_audit_env(&audit);
@@ -1643,17 +2159,41 @@ int main(int argc, char **argv)
 			goto fail;
 		}
 		if (memcmp(bk, cur_img, audit.prof->slot_a) != 0) {
-			fprintf(stderr, "FAIL-CLOSED: Rollback backup Stage-1/Stage-2 differs from "
-					"flash [0..0x%06x) — refusing!\n", audit.prof->slot_a);
-			free(bk);
-			free_audit_env(&audit);
-			goto fail;
+			if (audit.has_bootzpon && audit.bz.supported &&
+			    diff_only_in_bz_hook(bk, cur_img, audit.prof->slot_a, &audit.bz)) {
+				use_bz_hook = true;
+				memcpy(want_img + audit.bz.str_blk, bk + audit.bz.str_blk, target.erasesize);
+				memcpy(want_img + audit.bz.ptr_blk, bk + audit.bz.ptr_blk, target.erasesize);
+			} else {
+				fprintf(stderr, "FAIL-CLOSED: Rollback backup Stage-1/Stage-2 differs from "
+						"flash [0..0x%06x) outside verified hook sites — refusing!\n",
+					audit.prof->slot_a);
+				free(bk);
+				free_audit_env(&audit);
+				goto fail;
+			}
 		}
-		/* Only restore Slot A, Slot B, and Env — Stage-1/2 & Cfg Pool untouched */
+		/* Restore Slot A, Slot B, Env (and Stage-2 hook blocks if matched above) */
 		memcpy(want_img + audit.prof->slot_a, bk + audit.prof->slot_a, SLOT_SIZE);
 		memcpy(want_img + audit.prof->slot_b, bk + audit.prof->slot_b, SLOT_SIZE);
 		memcpy(want_img + audit.env_off, bk + audit.env_off, audit.env_size);
 		free(bk);
+	}
+
+	/* Hard immutable-zone proof before self-audit or touching flash */
+	if (memcmp(cur_img, want_img, target.erasesize) != 0) {
+		fprintf(stderr, "INTERNAL BUG: Block 0 [0..0x%x) modified — aborting!\n",
+			target.erasesize);
+		free_audit_env(&audit);
+		goto fail;
+	}
+	if (use_bz_hook && audit.bz.str_blk < BZ_SIG_TAIL_END &&
+	    memcmp(cur_img + audit.bz.str_blk, want_img + audit.bz.str_blk,
+		   BZ_SIG_TAIL_END - audit.bz.str_blk) != 0) {
+		fprintf(stderr, "INTERNAL BUG: Stage-1 signature tail [0x%x..0x%x) modified — aborting!\n",
+			audit.bz.str_blk, BZ_SIG_TAIL_END);
+		free_audit_env(&audit);
+		goto fail;
 	}
 
 	/* Self-audit the constructed target image before writing a single byte */
@@ -1662,6 +2202,17 @@ int main(int argc, char **argv)
 		fprintf(stderr, "FAIL-CLOSED: Constructed target image failed self-audit!\n");
 		free_audit_env(&audit);
 		goto fail;
+	}
+	if (use_bz_hook) {
+		bool expect_patched = (opt.action == ACT_FLASH || opt.action == ACT_EXPORT_STITCHED);
+		if (!verify_audit.bz.supported ||
+		    (expect_patched && !verify_audit.bz.already_patched) ||
+		    (opt.action == ACT_UNINSTALL && verify_audit.bz.already_patched)) {
+			fprintf(stderr, "FAIL-CLOSED: Post-construction bootzpon hook invariant failed!\n");
+			free_audit_env(&verify_audit);
+			free_audit_env(&audit);
+			goto fail;
+		}
 	}
 	free_audit_env(&verify_audit);
 
@@ -1714,19 +2265,24 @@ int main(int argc, char **argv)
 		       target.size / 1024U, cur_sha);
 	}
 
-	uint32_t env_prog_len = (audit.env_size + ERASE_BLK_SIZE - 1U) & ~(ERASE_BLK_SIZE - 1U);
+	uint32_t eb = target.erasesize;
+	uint32_t env_prog_len = (audit.env_size + eb - 1U) & ~(eb - 1U);
 	struct write_fence fence = {
+		.erasesize = eb,
 		.slot_a = audit.prof->slot_a,
 		.slot_b = audit.prof->slot_b,
 		.env_off = audit.env_off,
 		.env_size = env_prog_len,
 		.cfg_off = audit.prof->cfg_pool_off,
 		.cfg_size = audit.prof->cfg_pool_size,
+		.allow_bz_hook = use_bz_hook,
+		.bz_str_blk = use_bz_hook ? audit.bz.str_blk : 0U,
+		.bz_ptr_blk = use_bz_hook ? audit.bz.ptr_blk : 0U,
 	};
 
 	int wfd = -1;
 	if (!target.is_sim) {
-		wfd = open(target.dev_path, O_RDWR);
+		wfd = open(target.dev_path, O_RDWR | O_SYNC);
 		if (wfd < 0) {
 			fprintf(stderr, "ERROR: Failed to open %s O_RDWR: %s\n",
 				target.dev_path, strerror(errno));
@@ -1735,13 +2291,26 @@ int main(int argc, char **argv)
 		}
 	}
 
-	printf("\n[2/4] Programming in power-fail-safe order (Slot B -> Slot A -> Env)...\n");
+	printf("\n[2/4] Programming in power-fail-safe order (%s)...\n",
+	       (opt.action == ACT_UNINSTALL || opt.action == ACT_ROLLBACK)
+		       ? (use_bz_hook ? "S2 Ptr -> S2 Str -> Env -> Slot B -> Slot A"
+				      : "Env -> Slot B -> Slot A")
+		       : (use_bz_hook ? "Slot B -> Slot A -> Env -> S2 Str -> S2 Ptr"
+				      : "Slot B -> Slot A -> Env"));
+	set_flash_signal_shield(true);
 	int pr = 0;
 	if (opt.action == ACT_UNINSTALL || opt.action == ACT_ROLLBACK) {
-		/* For uninstall/rollback: update Env first so stock bootcmd is active
+		/* Restore Stage-2 hook blocks & Env first so stock bootzpon/bootcmd is active
 		 * before clearing/reverting Slot A & Slot B. */
-		pr = program_region_checked(wfd, &target, &fence, cur_img, want_img,
-					    audit.env_off, env_prog_len, "Env");
+		if (use_bz_hook)
+			pr = program_region_checked(wfd, &target, &fence, cur_img, want_img,
+						    audit.bz.ptr_blk, eb, "S2-Ptr");
+		if (pr == 0 && use_bz_hook)
+			pr = program_region_checked(wfd, &target, &fence, cur_img, want_img,
+						    audit.bz.str_blk, eb, "S2-Str");
+		if (pr == 0)
+			pr = program_region_checked(wfd, &target, &fence, cur_img, want_img,
+						    audit.env_off, env_prog_len, "Env");
 		if (pr == 0)
 			pr = program_region_checked(wfd, &target, &fence, cur_img, want_img,
 						    audit.prof->slot_b, SLOT_SIZE, "Slot B");
@@ -1749,8 +2318,9 @@ int main(int argc, char **argv)
 			pr = program_region_checked(wfd, &target, &fence, cur_img, want_img,
 						    audit.prof->slot_a, SLOT_SIZE, "Slot A");
 	} else {
-		/* For install/upgrade: Slot B -> Slot A -> Env so power loss before Env
-		 * leaves stock bootcmd untouched, and once Env flips both slots are ready. */
+		/* For install/upgrade: Slot B -> Slot A -> Env [-> S2 Str -> S2 Ptr]
+		 * so power loss before S2 hook leaves stock boot untouched, and once
+		 * S2-Str flips, `run o;bootzpon` immediately boots Slot A/B. */
 		pr = program_region_checked(wfd, &target, &fence, cur_img, want_img,
 					    audit.prof->slot_b, SLOT_SIZE, "Slot B");
 		if (pr == 0)
@@ -1759,7 +2329,14 @@ int main(int argc, char **argv)
 		if (pr == 0)
 			pr = program_region_checked(wfd, &target, &fence, cur_img, want_img,
 						    audit.env_off, env_prog_len, "Env");
+		if (pr == 0 && use_bz_hook)
+			pr = program_region_checked(wfd, &target, &fence, cur_img, want_img,
+						    audit.bz.str_blk, eb, "S2-Str");
+		if (pr == 0 && use_bz_hook)
+			pr = program_region_checked(wfd, &target, &fence, cur_img, want_img,
+						    audit.bz.ptr_blk, eb, "S2-Ptr");
 	}
+	set_flash_signal_shield(false);
 	if (wfd >= 0)
 		close(wfd);
 	if (pr != 0) {
@@ -1808,10 +2385,17 @@ int main(int argc, char **argv)
 
 	printf("\n[4/4] DONE! ");
 	if (opt.action == ACT_FLASH) {
-		printf("ZWRT U-Boot installed safely (recovery WebUI: http://%u.%u.%u.%u).\n",
-		       umeta.ip[0], umeta.ip[1], umeta.ip[2], umeta.ip[3]);
+		if (use_bz_hook) {
+			printf("ZWRT U-Boot + 22B bootzpon hook + env (ub_a/ub_b/o/bootdelay=3) installed!\n");
+			printf("      Next reboot boots directly into ZWRT U-Boot (WebUI: http://%u.%u.%u.%u).\n",
+			       umeta.ip[0], umeta.ip[1], umeta.ip[2], umeta.ip[3]);
+		} else {
+			printf("ZWRT U-Boot installed safely (recovery WebUI: http://%u.%u.%u.%u).\n",
+			       umeta.ip[0], umeta.ip[1], umeta.ip[2], umeta.ip[3]);
+		}
 	} else if (opt.action == ACT_UNINSTALL) {
-		printf("ZWRT U-Boot uninstalled and original bootcmd restored.\n");
+		printf("ZWRT U-Boot uninstalled and original %s restored.\n",
+		       use_bz_hook ? "Stage-2 bootzpon + env" : "bootcmd");
 	} else if (opt.action == ACT_ROLLBACK) {
 		printf("Rollback completed cleanly.\n");
 	}

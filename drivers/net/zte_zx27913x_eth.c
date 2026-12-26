@@ -114,8 +114,34 @@ static inline unsigned long zx_ext_mdio_base_sel(void)
 #define ZX_EXT_MDIO_BASE ((BOARD_EXT_PHY_MDIO_BUS == 1U) ? ZX_MDIO1_BASE : ZX_MDIO0_BASE)
 #endif
 
+#if !BOARD_IS_ZX279132
+static void zx_mdio_ctrl_por(unsigned long base)
+{
+	u32 v;
+
+	/* Stock U-Boot mdio_miiphy_init (0x6e3b4/0x6e428): clear go/bit15, clear
+	 * IRQ, set bit12 (C45/mode), clear bit13, reset cfg0.
+	 */
+	v = readl((void __iomem *)(base + 0x14));
+	v &= ~0x4000U;
+	writel(v, (void __iomem *)(base + 0x14));
+	v = readl((void __iomem *)(base + 0x14));
+	v &= ~0x8000U;
+	writel(v, (void __iomem *)(base + 0x14));
+	writel(0, (void __iomem *)(base + 0x10));
+	v = readl((void __iomem *)(base + 0x14));
+	v |= 0x1000U;
+	writel(v, (void __iomem *)(base + 0x14));
+	v = readl((void __iomem *)(base + 0x14));
+	v &= ~0x2000U;
+	writel(v, (void __iomem *)(base + 0x14));
+	writel(0, (void __iomem *)(base + 0x0c));
+}
+#endif
+
 static void zx_mdio0_hw_reset(bool pulse_ext_phy_gpio)
 {
+#if BOARD_IS_ZX279132
 	u32 rst;
 
 #if !BOARD_IS_GENERIC_PROBE && (BOARD_EXT_PHY_MDIO_BUS == 0U)
@@ -137,14 +163,41 @@ static void zx_mdio0_hw_reset(bool pulse_ext_phy_gpio)
 	udelay(400);
 	writel(rst | 0x13U, (void __iomem *)(ZX_LSP1_CRM_BASE + 0x08));
 	udelay(400);
-#elif BOARD_IS_GENERIC_PROBE && !BOARD_IS_ZX279132
+#endif
+#else
+	/* ZX279133: stock U-Boot clock/GE init writes LSP1_CRM+0x04/+0x08 in full:
+	 * bits[17:11] = 0x27 -> 100 MHz / 40 = 2.5 MHz MDIO clock, bit4 = rst_n,
+	 * bits 0/1/3 = clock enables.  Leaving the divider at cold-boot reset (0)
+	 * clocks MDIO0 far above the internal GE PHY limit (BMSR=0).
+	 */
+#if !BOARD_IS_GENERIC_PROBE && (BOARD_EXT_PHY_MDIO_BUS == 0U)
+	zx_pinctrl_mux_mdio0();
+#endif
+	writel(readl((void __iomem *)(ZX_TOPCRM_BASE + 0x38)) | 0x00b00000U,
+	       (void __iomem *)(ZX_TOPCRM_BASE + 0x38));
+
+	writel(0x0001380bU, (void __iomem *)(ZX_LSP1_CRM_BASE + 0x04));
+	udelay(100);
+	writel(0x0001381bU, (void __iomem *)(ZX_LSP1_CRM_BASE + 0x04));
+	udelay(400);
+	zx_mdio_ctrl_por(ZX_MDIO0_BASE);
+
+#if BOARD_EXT_PHY_MDIO_BUS == 1U
+	zx_pinctrl_mux_mdio1();
+	writel(0x0001380bU, (void __iomem *)(ZX_LSP1_CRM_BASE + 0x08));
+	udelay(100);
+	writel(0x0001381bU, (void __iomem *)(ZX_LSP1_CRM_BASE + 0x08));
+	udelay(400);
+	zx_mdio_ctrl_por(ZX_MDIO1_BASE);
+#elif BOARD_IS_GENERIC_PROBE
 	if (zx_probe_stock_has_mdio1_pins()) {
-		rst = readl((void __iomem *)(ZX_LSP1_CRM_BASE + 0x08));
-		writel((rst & ~0x10U) | 0x03U, (void __iomem *)(ZX_LSP1_CRM_BASE + 0x08));
+		writel(0x0001380bU, (void __iomem *)(ZX_LSP1_CRM_BASE + 0x08));
+		udelay(100);
+		writel(0x0001381bU, (void __iomem *)(ZX_LSP1_CRM_BASE + 0x08));
 		udelay(400);
-		writel(rst | 0x13U, (void __iomem *)(ZX_LSP1_CRM_BASE + 0x08));
-		udelay(400);
+		zx_mdio_ctrl_por(ZX_MDIO1_BASE);
 	}
+#endif
 #endif
 
 #if BOARD_PHY_RST_GPIO >= 0
@@ -375,11 +428,90 @@ bool zx_eth_any_phy_linked_fast(void)
 
 static void zx_topcrm_enable_eth_clocks(void);
 
+#if !BOARD_IS_ZX279132
+static int zx_mdio0_c22_read_raw(u8 phy, u8 reg)
+{
+	u32 cmd = 0x1800U | (((u32)phy & 0x1fU) << 5) | (reg & 0x1fU);
+
+	if (zx_mdio_exec_base(ZX_MDIO0_BASE, cmd))
+		return -ETIMEDOUT;
+	return (int)(readl((void __iomem *)(ZX_MDIO0_BASE + 0x08)) & 0xffffU);
+}
+
+static int zx_mdio0_c22_write_raw(u8 phy, u8 reg, u16 val)
+{
+	u32 cmd = 0x1400U | (((u32)phy & 0x1fU) << 5) | (reg & 0x1fU);
+
+	writel(val, (void __iomem *)(ZX_MDIO0_BASE + 0x04));
+	return zx_mdio_exec_base(ZX_MDIO0_BASE, cmd);
+}
+
+#if BOARD_GEPHY_LED_POLAR_INV
+static void zx_gephy_inner_led_polar_set(void)
+{
+	u32 i;
+
+	for (i = 0; i < 4U; i++) {
+		ulong reg = 0x10e000c8UL + i * 4UL;
+		writel(readl((void __iomem *)reg) | 0x80U, (void __iomem *)reg);
+	}
+}
+#endif
+
+/*
+ * Stock ZX279133 internal GE PHY cold-boot sequence (0x6ecbc..0x6ef98):
+ *   - TOPCRM+0x4c |= 0x00ff8000 & 0x10e000c0 = 0x32d40200 (in zx_topcrm_enable_eth_clocks)
+ *   - Internal PHY 0x0a paged tuning writes (explicitly via MDIO0 so boards with
+ *     BOARD_HAS_GE_PORT0==0 and MDIO1 external PHY never leak writes onto MDIO1)
+ *   - Internal PHYs 0x0a..0x0d reg 0x10 = 0x8001, reg 0x11 = 0x0000
+ */
+static void zx_gephy_stock_phy_init(void)
+{
+	static const u16 seq[][2] = {
+		{ 0x10, 0xb407 }, { 0x11, 0x001c },
+		{ 0x10, 0xb406 }, { 0x11, 0x0010 },
+		{ 0x10, 0xb404 }, { 0x11, 0x0018 },
+		{ 0x10, 0xb640 }, { 0x11, 0x0014 },
+		{ 0x10, 0xb651 }, { 0x11, 0x0004 },
+		{ 0x10, 0xb410 }, { 0x11, 0x0007 },
+		{ 0x10, 0xb644 }, { 0x11, 0x0002 },
+		{ 0x10, 0xbc01 }, { 0x11, 0x0000 },
+		{ 0x10, 0xbc02 }, { 0x11, 0x0001 },
+		{ 0x10, 0xbc03 }, { 0x11, 0x0001 },
+		{ 0x10, 0xbc04 }, { 0x11, 0x0001 },
+	};
+	u32 i;
+	int v;
+
+	for (i = 0; i < ARRAY_SIZE(seq); i++)
+		zx_mdio0_c22_write_raw(0x0aU, (u8)seq[i][0], seq[i][1]);
+	zx_mdio0_c22_write_raw(0x0aU, 0x1e, 0x0000);
+	v = zx_mdio0_c22_read_raw(0x0aU, 0x16);
+	if (v >= 0)
+		zx_mdio0_c22_write_raw(0x0aU, 0x16, (u16)(v | 0x8000));
+	zx_mdio0_c22_write_raw(0x0aU, 0x1e, 0x0000);
+
+	for (i = 0; i < 4U; i++) {
+		u8 phy = (u8)(0x0aU + i);
+		zx_mdio0_c22_write_raw(phy, 0x10, 0x8001);
+		zx_mdio0_c22_write_raw(phy, 0x11, 0x0000);
+	}
+}
+#endif
+
 static void zx_gmii_phys_init(void)
 {
 	u8 phy;
 
 	zx_topcrm_enable_eth_clocks();
+#if !BOARD_IS_ZX279132
+#if BOARD_GEPHY_LED_POLAR_INV
+	zx_gephy_inner_led_polar_set();
+	udelay(2000);
+#endif
+	zx_gephy_stock_phy_init();
+	udelay(2000);
+#endif
 	writel(readl((void __iomem *)(ZX_NPPT_BASE + 0x200018UL)) | 0x1000U,
 	       (void __iomem *)(ZX_NPPT_BASE + 0x200018UL));
 	udelay(200);
@@ -572,6 +704,10 @@ static void zx_topcrm_enable_eth_clocks(void)
 	/* ZX279133 ONLY: TOPCRM+0x0c is CLK_MUX_READ_ONLY on ZX279132 (Source C zx279132.dtsi:533) */
 	writel((readl((void __iomem *)(ZX_TOPCRM_BASE + 0x0c)) & ~0x07000000U) | 0x06000000U,
 	       (void __iomem *)(ZX_TOPCRM_BASE + 0x0c));
+	/* Stock ZX279133 GE init: TOPCRM+0x4c gate + GE PHY control block 0x10e000c0 */
+	writel(readl((void __iomem *)(ZX_TOPCRM_BASE + 0x4c)) | 0x00ff8000U,
+	       (void __iomem *)(ZX_TOPCRM_BASE + 0x4c));
+	writel(0x32d40200U, (void __iomem *)0x10e000c0UL);
 #endif
 	writel(readl((void __iomem *)(ZX_TOPCRM_BASE + 0x44)) | 0x311U,
 	       (void __iomem *)(ZX_TOPCRM_BASE + 0x44));

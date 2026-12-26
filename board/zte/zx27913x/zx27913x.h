@@ -85,6 +85,18 @@ bool zx_mtd1_layout_verified(void);
 #define UBOOT_STOCK_ENV_SIZE     zx_mtd1_stock_env_size()
 #define ZWRT_CFG_POOL_OFF        zx_mtd1_cfg_pool_off()
 #define ZWRT_CFG_POOL_SIZE       zx_mtd1_cfg_pool_size()
+#elif BOARD_NAND_PAGE_SIZE == 4096U
+/* 3 MiB u-boot partition on 4 KiB-page / 256 KiB-PEB SPI-NAND (e.g. G100):
+ * PEB 7 (0x1c0000) Slot A, PEB 8 (0x200000) Slot B, PEB 10 (0x280000) 256K stock Env,
+ * PEB 11 (0x2c0000) 256K cfg pool — strictly 256 KiB aligned and disjoint from Env.
+ */
+#define UBOOT_SLOT_A_OFF         0x001c0000U
+#define UBOOT_SLOT_B_OFF         0x00200000U
+#define UBOOT_SLOT_SIZE          0x00040000U
+#define UBOOT_STOCK_ENV_OFF      0x00280000U
+#define UBOOT_STOCK_ENV_SIZE     0x00040000U
+#define ZWRT_CFG_POOL_OFF        0x002c0000U
+#define ZWRT_CFG_POOL_SIZE       0x00040000U
 #else
 /* 3 MiB u-boot partition tail dual-slot + 3-block zero-wear cfg pool (SOBS v1.0) */
 #define UBOOT_SLOT_A_OFF         0x001c0000U
@@ -98,6 +110,7 @@ bool zx_mtd1_layout_verified(void);
 #define UBOOT_SLOT_A_PAGE        (UBOOT_SLOT_A_OFF / SPINAND_PAGE_SIZE)
 #define UBOOT_SLOT_B_PAGE        (UBOOT_SLOT_B_OFF / SPINAND_PAGE_SIZE)
 #define UBOOT_SLOT_PAGES         (UBOOT_SLOT_SIZE / SPINAND_PAGE_SIZE)
+#define UBOOT_SLOT_BLKS          (UBOOT_SLOT_SIZE / SPINAND_BLK_SIZE)
 
 /* Per-board DTS-derived hardware RO fence & runtime-probed NAND geometry */
 #define ZWRT_FENCE_START         BOARD_FENCE_START
@@ -112,7 +125,7 @@ bool zx_mtd1_layout_verified(void);
  *     stays below 256M/512M/1G DDR top; dynamically protected via /reserved-memory no-map)
  */
 #if BOARD_IS_ZX279132
-#define ZWRT_WARM_COOKIE_ADDR      0x9fffff80UL
+#define ZWRT_WARM_COOKIE_ADDR      (BOARD_DRAM_TOP - 0x80UL)
 #else
 #define ZWRT_WARM_COOKIE_ADDR      0x8f9fff80UL
 #endif
@@ -126,7 +139,7 @@ bool zx_mtd1_layout_verified(void);
 #define ZWRT_CFG_BLK_MAX           ((ZWRT_CFG_POOL_OFF + ZWRT_CFG_POOL_SIZE) / SPINAND_BLK_SIZE)
 #define ZWRT_CFG_POOL_MIN_PAGE     (ZWRT_CFG_POOL_OFF / SPINAND_PAGE_SIZE)
 #define ZWRT_CFG_POOL_MAX_PAGE     ((ZWRT_CFG_POOL_OFF + ZWRT_CFG_POOL_SIZE) / SPINAND_PAGE_SIZE)
-#if BOARD_IS_ZX279132
+#if BOARD_IS_ZX279132 && BOARD_FENCE_START > 0x01980000U
 #define ZWRT_LEGACY_G76P_BLK_START (0x01980000U / SPINAND_BLK_SIZE)
 #define ZWRT_LEGACY_G76P_BLK_END   (0x01a00000U / SPINAND_BLK_SIZE)
 #else

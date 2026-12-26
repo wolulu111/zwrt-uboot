@@ -56,6 +56,8 @@
 #include "sk_d841n.h"
 #elif defined(CONFIG_ZWRT_BOARD_SK_D847N)
 #include "sk_d847n.h"
+#elif defined(CONFIG_ZWRT_BOARD_SK_D849L)
+#include "sk_d849l.h"
 #elif defined(CONFIG_ZWRT_BOARD_G7615)
 #include "g7615.h"
 #elif defined(CONFIG_ZWRT_BOARD_G7615A)
@@ -64,6 +66,8 @@
 #include "cmdc_hx5_fm1pro.h"
 #elif defined(CONFIG_ZWRT_BOARD_ZTE_HX5_FM1PRO)
 #include "zte_hx5_fm1pro.h"
+#elif defined(CONFIG_ZWRT_BOARD_G100)
+#include "g100.h"
 #elif defined(CONFIG_ZWRT_BOARD_ZX279133_PROBE)
 #include "zx279133_probe.h"
 #elif defined(CONFIG_ZWRT_BOARD_ZX279132_PROBE)

@@ -46,7 +46,7 @@
 #define ZTE_PSCI_SRAM_WINDOW    0x00030000UL /* 0x00200000..0x00230000 on-chip SRAM */
 #define ZTE_PSCI_SPIN_MBOX_BASE 0x00204000UL /* Secondary CPU spin-table @ 0x00204000 */
 #define ZTE_PSCI_PATCH_RSV_BASE BOARD_SECMON_START
-#define ZTE_PSCI_PATCH_RSV_END  0xa0000000UL
+#define ZTE_PSCI_PATCH_RSV_END  BOARD_DRAM_TOP
 
 enum zx_psci_mode {
 	ZX_PSCI_NONE               = 0,
@@ -165,7 +165,7 @@ static bool orig_vbar_el3_is_resident_monitor(u64 vbar)
 		ulong cand_ub = (ulong)(vbar - 0x800ULL);
 		if (is_arm64_uncond_branch(readl((const void *)cand_ub)) &&
 		    rd_aligned64_mmio(cand_ub + 8UL) >= 0x80000000ULL &&
-		    rd_aligned64_mmio(cand_ub + 8UL) < 0xa0000000ULL)
+		    rd_aligned64_mmio(cand_ub + 8UL) < (u64)BOARD_DRAM_TOP)
 			return false;
 	}
 
@@ -213,18 +213,18 @@ static noinline bool decode_stage2_psci_at(ulong cand_base)
 	bool has_ver = false, has_cpu_on = false;
 	ulong vec_vma = 0, msr_fn_vma = 0;
 
-	if ((cand_base & 0xfffUL) != 0 || cand_base < 0x80000000UL || cand_base > 0x9ffef000UL)
+	if ((cand_base & 0xfffUL) != 0 || cand_base < 0x80000000UL || cand_base > (BOARD_DRAM_TOP - 0x11000UL))
 		return false;
 	if (!is_arm64_uncond_branch(readl((const void *)cand_base)))
 		return false;
 	text_base = rd_aligned64_mmio(cand_base + 8UL);
-	if (text_base < 0x80000000ULL || text_base >= 0x9c000000ULL ||
+	if (text_base < 0x80000000ULL || text_base >= (u64)(BOARD_DRAM_TOP - 0x04000000UL) ||
 	    (text_base & 0xfffULL) != 0 || (u64)cand_base < text_base)
 		return false;
 	reloc_off = (u64)cand_base - text_base;
 
 	/* Single-pass abstract register scan (prevents GCC 2x loop unrolling) */
-	for (off = 0x400U; off < 0x8000U && cand_base + off + 4UL <= 0xa0000000UL; off += 4U) {
+	for (off = 0x400U; off < 0x8000U && cand_base + off + 4UL <= BOARD_DRAM_TOP; off += 4U) {
 		ulong pc = cand_base + off;
 		u32 insn = readl((const void *)pc);
 		u32 rd = insn & 31U, rn = (insn >> 5) & 31U;
@@ -242,7 +242,7 @@ static noinline bool decode_stage2_psci_at(ulong cand_base)
 			    rv[1] < (u64)(cand_base + 0x1a0000UL) &&
 			    (rv[1] & 3ULL) == 0 &&
 			    rv[2] >= 0x400ULL && rv[2] <= (u64)ZTE_PSCI_MAX_BLOB_SIZE &&
-			    (rv[2] & 3ULL) == 0 && rv[1] + rv[2] <= 0xa0000000ULL) {
+			    (rv[2] & 3ULL) == 0 && rv[1] + rv[2] <= (u64)BOARD_DRAM_TOP) {
 				sec_base  = rv[0];
 				sec_start = rv[1];
 				sec_sz    = rv[2];
@@ -305,7 +305,7 @@ static noinline bool decode_stage2_psci_at(ulong cand_base)
 			u32 raw19 = (insn >> 5) & 0x7ffffU;
 			s64 simm = (raw19 & 0x40000U) ? (s64)((u64)raw19 | ~0x7ffffULL) : (s64)raw19;
 			ulong lit = (ulong)((s64)pc + (simm << 2));
-			if (lit >= cand_base && lit + 8UL <= 0xa0000000UL && (lit & 3UL) == 0) {
+			if (lit >= cand_base && lit + 8UL <= BOARD_DRAM_TOP && (lit & 3UL) == 0) {
 				rv[rd] = rd_aligned64_mmio(lit);
 				rk[rd] = 1;
 			} else {
@@ -406,7 +406,7 @@ static bool zwrt_capture_stage2_armv8_psci(void)
 
 	if (current_el() != 3)
 		return false;
-	if (g_orig_vbar_el3 >= 0x80000800ULL && g_orig_vbar_el3 <= 0x9fff0000ULL) {
+	if (g_orig_vbar_el3 >= 0x80000800ULL && g_orig_vbar_el3 <= (u64)(BOARD_DRAM_TOP - 0x10000UL)) {
 		for (off = 0x800UL; off <= 0x1800UL; off += 0x800UL) {
 			if (decode_stage2_psci_at((ulong)g_orig_vbar_el3 - off))
 				return true;
@@ -426,8 +426,8 @@ static noinline u32 zwrt_enum_0x2ed0_blobs(bool include_mtd1, bool stop_on_verif
 
 	if (current_el() == 3) {
 		for (w = 0; w < 2U; w++) {
-			ulong ws = w ? 0x9e000000UL : ZTE_PSCI_SRAM_BASE;
-			ulong we = w ? 0xa0000000UL : (ZTE_PSCI_SRAM_BASE + 0x10000UL);
+			ulong ws = w ? BOARD_DRAM_TOP_RSV : ZTE_PSCI_SRAM_BASE;
+			ulong we = w ? BOARD_DRAM_TOP : (ZTE_PSCI_SRAM_BASE + 0x10000UL);
 			const char *wn = w ? "dram" : "sram";
 
 			for (addr = ws; addr + ZTE_PSCI_BLOB_SIZE <= we; addr += 4UL) {
@@ -562,14 +562,14 @@ static noinline bool zwrt_capture_t60g_stock_psci(void)
 
 	if (current_el() != 3)
 		return false;
-	if (g_orig_vbar_el3 < 0x80000800ULL || g_orig_vbar_el3 > 0x9fff0000ULL)
+	if (g_orig_vbar_el3 < 0x80000800ULL || g_orig_vbar_el3 > (u64)(BOARD_DRAM_TOP - 0x10000UL))
 		return false;
 	cand_base = (ulong)g_orig_vbar_el3 - 0x800UL;
 	if (!is_arm64_uncond_branch(readl((const void *)cand_base)))
 		return false;
 	scan_limit = cand_base + 0x80000UL;
-	if (scan_limit > 0xa0000000UL)
-		scan_limit = 0xa0000000UL;
+	if (scan_limit > BOARD_DRAM_TOP)
+		scan_limit = BOARD_DRAM_TOP;
 
 	for (a = cand_base + 0x1000UL; a + 0x3000UL <= scan_limit; a += 4UL) {
 		bool vec_ok = true;
@@ -1092,6 +1092,32 @@ static int stage_kernel_safe(const char *comp, const u8 *src, u32 src_len,
 	}
 	*out_len = dst_len;
 	return 0;
+}
+
+/*
+ * Stock Linux FIT DTB on SPI-NAND boards often ships /soc/spifc@0x10d0f000
+ * ("zxic,zx-spifc") as status="disabled" and relies on the stock bootloader
+ * to flip it to "okay" before handoff so the stock kernel probes zx-spifc
+ * and parses dynamic partitions. OpenWrt kernels use "zte,zx279133-sfc" and
+ * are unaffected. Never enable on Denali parallel-NAND boards whose pads
+ * overlap spifc_pins.
+ */
+static void fdt_enable_stock_spifc(void *fdt)
+{
+	const struct zx_spinand_info *ni = zx_spifc_get_info();
+	int n = -1;
+
+	if (ni && ni->is_denali)
+		return;
+
+	while ((n = fdt_node_offset_by_compatible(fdt, n, "zxic,zx-spifc")) >= 0) {
+		const char *st = fdt_getprop(fdt, n, "status", NULL);
+
+		if (st && st[0] && strcmp(st, "okay")) {
+			printf("zwrtboot: enabling stock spifc node (status was '%s')\n", st);
+			(void)fdt_setprop_string(fdt, n, "status", "okay");
+		}
+	}
 }
 
 static void sync_fdt_partitions(void *fdt)
@@ -1728,6 +1754,7 @@ noinline int zwrt_boot_ram_image(const u8 *buf, u32 len, bool sync_dtb_parts)
 			fdt_setprop(fdt_dst, ch, "syzygy,cfg-region", cfg_reg, sizeof(cfg_reg));
 		}
 	}
+	fdt_enable_stock_spifc((void *)ZWRT_DTB_STAGE_ADDR);
 	if (sync_dtb_parts)
 		sync_fdt_partitions((void *)ZWRT_DTB_STAGE_ADDR);
 	else

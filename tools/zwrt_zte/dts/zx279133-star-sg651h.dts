@@ -166,13 +166,12 @@
 	status = "okay";
 
 	/*
-	 * OEM bdinfo.outerphy-reset-gpio = gpio1.1 with flag 0 (active high).
+	 * GPIO17 (gpio1.1) PHY reset is active-low (hardware-verified on SG651H:
+	 * YT8821 PHY ID 0x4f51ea19, 2500base-x LAN1 UP; matches Linux DTS).
 	 * Pulse it for 50 ms and allow 300 ms for the PHY to come back before
-	 * the C45 probe.  CONFIG_MOTORCOMM_PHY is not enabled in this tree, so
-	 * the generic ieee802.3-c45 binding is the correct starting point;
-	 * the ZX279133 patches already recognise PHY ID 0x4f51ea10 (YT8821).
+	 * the C45 probe.
 	 */
-	reset-gpios = <&gpio1 1 GPIO_ACTIVE_HIGH>;
+	reset-gpios = <&gpio1 1 GPIO_ACTIVE_LOW>;
 	reset-delay-us = <50000>;
 	reset-post-delay-us = <300000>;
 

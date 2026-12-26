@@ -81,5 +81,26 @@ struct zwrt_part_desc {
 #ifndef BOARD_GE_PORT0_LAN
 #define BOARD_GE_PORT0_LAN        1U
 #endif
+#ifndef BOARD_DRAM_TOP
+#define BOARD_DRAM_TOP            0xa0000000UL
+#endif
+#ifndef BOARD_DRAM_TOP_RSV
+#define BOARD_DRAM_TOP_RSV        (BOARD_DRAM_TOP - 0x02000000UL)
+#endif
+#ifndef BOARD_LAN1_MUX_OE_GPIO
+#define BOARD_LAN1_MUX_OE_GPIO    (-1)
+#endif
+#ifndef BOARD_LAN1_MUX_SEL_GPIO
+#define BOARD_LAN1_MUX_SEL_GPIO   (-1)
+#endif
+#ifndef BOARD_LAN1_MUX_SEL_VAL
+#define BOARD_LAN1_MUX_SEL_VAL    0
+#endif
+#ifndef BOARD_RECOVERY_RESET_ONLY
+#define BOARD_RECOVERY_RESET_ONLY 0
+#endif
+#ifndef BOARD_GEPHY_LED_POLAR_INV
+#define BOARD_GEPHY_LED_POLAR_INV 0
+#endif
 
 #endif /* _ZWRT_BOARD_PROFILES_H_ */

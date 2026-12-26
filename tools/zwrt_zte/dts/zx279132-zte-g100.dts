@@ -1,0 +1,460 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+/*
+ * Device Tree for ZTE ZXHN G100 (ZX279132, project-132SG, board vid=75 / HW V1.0)
+ *
+ * Verified directly from full 512 MiB SPI-NAND backup (g100_mtd mtd1..mtd13,
+ * OEM firmware ZXHN G100 UNI V1.0.0P1N7, U-Boot 2016.01-rc3 V1.0.0P1N6):
+ *  - SoC:      ZTE ZXIC ZX279132 (28nm 4x Cortex-A53 @ 250..1100 MHz, pvt@600100)
+ *  - Memory:   1 GiB DDR @ 0x80000000 (bootcmd mem=1024M patch=bef80000):
+ *                * 0x8f800000..0x8fa00000  ipsec_reserved     2 MiB (BTTL SEC)
+ *                * 0x93000000..0x95000000  woe_ddr_reserved  32 MiB (disabled in v1)
+ *                * 0x95000000..0x9ba00000  linux,cma         32 MiB (below WOE 0x9ba00000 limit)
+ *                * 0xbcc70000..0xbcc80000  uboot_el3_stack   64 KiB (CPU0 SP_EL3 ~0xbcc73900)
+ *                * 0xbef80000..0xc0000000  secmon_reserved 16.5 MiB (EL3 patch=bef80000;
+ *                  replaces the 512 MiB template buffer@9ef80000)
+ *  - Flash:    512 MiB SPI-NAND (256 KiB PEB, 4 KiB page) on &spifc @ 104 MHz:
+ *                * 0x00000000..0x01700000  23 MiB factory-locked RO region:
+ *                  u-boot (3M, env @ 0x280000) + others (2M) + parameter tags
+ *                  (2M, JFFS2 /paramtag + /bob_ux3326.bin) + wlan (2M, JFFS2
+ *                  /caldata 0x7916) + usercfg (8M) + dbus (6M)
+ *                * 0x01700000..0x02700000  16 MiB kernel (raw 64-bit FIT,
+ *                  booted by zwrt-uboot)
+ *                * 0x02700000..0x1fc00000 469 MiB shared UBI (rootfs + overlay)
+ *                * 0x1fc00000..0x20000000   4 MiB RO bbt_reserved (top 16 PEBs)
+ *  - Wi-Fi:    MediaTek MT7976 + MT7916 AX3000 DBDC on dual-HIF PCIe0 + PCIe1
+ *              with 0-CPU WOE hardware offload; dedicated rail & PERST# GPIOs:
+ *                * WLAN_RESET  = gpio1.9  (GPIO 25, output-high)
+ *                * WIFI_1DOT8V = gpio2.3  (GPIO 35, output-high)
+ *                * WIFI_3DOT3V = gpio4.5  (GPIO 69, output-high)
+ *                * WIFI_1V     = gpio4.6  (GPIO 70, output-high)
+ *  - Ethernet: 5 physical RJ45 ports mapped 1:1 to OEM vid=75 netport swports:
+ *                * lan1..lan4: 4x 1GbE internal GE PHYs 0xa..0xd on &mdio0
+ *                  (LAN1 = SMAC2/port@2, LAN2 = SMAC3/port@3,
+ *                   LAN3 = SMAC0/port@0, LAN4 = SMAC1/port@1)
+ *                * lan5:       1x 2.5GbE Realtek RTL8221B (C45 @ MDIO0 PHY 1 ->
+ *                  XMAC1/XPCS1/Uni-SerDes Lane 1; 2.5G_PHY_RST on gpio2.4 is
+ *                  released high by U-Boot and intentionally not pulsed on ifup)
+ *                * Internal FTTR (swport=4, XMAC0 -> external SRAM FPGA + UX3326):
+ *                  requires proprietary 3.8 MiB FPGA bitstream; intentionally
+ *                  omitted per ZWRT open-source policy.
+ *  - Optical:  Upstream 10G XG-PON1 / Combo PON (Semtech GN28L96 on V1.0 vid=73/75,
+ *              GN28L95 on V1.1 vid=121) on hardware &i2c0 (p0-7/p0-8),
+ *              txp-gpios = gpio2.2 (active-low), opsd-gpios = gpio2.1 (active-low),
+ *              pon_ben = p2-3, plus PON_POWER_ON (gpio2.15=1), BOB_CHIP_RESET
+ *              (gpio2.6=1), and SerDes MUX BI_SWITCH_EN/SEL (gpio1.13=0, gpio1.14=0).
+ *  - USB:      Dual non-coherent USB 3.0 xHCI (&usb2 @ 0x15008000 + &usb3 @ 0x15010000)
+ *  - Front UI: 3x active-low GPIO keys (reset=gpio1.10, wlan=gpio0.1, led=gpio0.6).
+ *              NOTE on 21-bit 74HC595 shift-register LEDs (OEM vid=75 ex_bits=21,
+ *              gpio 96..116 -> sr_bit 0..20: 0=WAN, 1..4=PHONE1..4, 5..8=LAN1..4,
+ *              9=VPN, 10=WLAN, 11=USB, 12=NET_AD, 13=2.5GE_SFP, 14=POWER, 15=LOS,
+ *              16=PON, 17=SYS_RED, 18=SYS_GRE, 19=OLT_G, 20=POE/F):
+ *              OEM table lists OE_LATCH=20 (gpio1.4), LED_DATA=49 (gpio3.1),
+ *              LED_RST=51 (gpio3.3), LE_LATCH=52 (gpio3.4 / p3-9), and
+ *              LED_CLK=54 (gpio3.6 / p3-11). On SPI-NAND boot (boot_mode == 3),
+ *              pins 52..57 (p3-9..p3-12, p4-0..p4-1) carry &spifc CLK/CS/SIO0..3
+ *              (PINMUX[3][31:24]=0x55, PINMUX[4][3:0]=0x5). Under Linux strict
+ *              pinctrl, claiming gpio3.4..7 steals spifc_pins and causes SPI-NAND
+ *              -ETIMEDOUT (-110); never bind pins 52..57 to GPIO consumers here.
+ */
+/dts-v1/;
+
+#include <dt-bindings/input/input.h>
+#include "zx279132-xgpon-onu.dtsi"
+
+/ {
+	model = "ZTE ZXHN G100";
+	compatible = "zte,g100", "zte,zxhn-g100", "zte,zx279132";
+
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x0 0x80000000 0x0 0x40000000>;
+	};
+
+	reserved-memory {
+		/* Replace 512 MiB template 0x9ef80000 carveout with 1 GiB patch=bef80000. */
+		/delete-node/ buffer@9ef80000;
+
+		woe_ddr_reserved: buffer@93000000 {
+			status = "disabled";
+			reg = <0x0 0x93000000 0x0 0x02000000>;
+			no-map;
+		};
+
+		/*
+		 * Keep default 32 MiB CMA below ZTE_WOE_ZX132_DMA_MAX_PA
+		 * (0x9ba00000) so zx279133-woe coherent RX slab allocations
+		 * on 1 GiB DDR succeed without falling back to SW path.
+		 */
+		linux_cma: linux,cma {
+			compatible = "shared-dma-pool";
+			reusable;
+			size = <0x0 0x02000000>;
+			alignment = <0x0 0x00200000>;
+			alloc-ranges = <0x0 0x95000000 0x0 0x06a00000>;
+			linux,cma-default;
+		};
+
+		/*
+		 * OEM ZX279132 U-Boot switches SP_EL3 to IRAM (0x206930) only
+		 * on secondary CPUs; CPU0 keeps SP_EL3 on U-Boot's relocated
+		 * DDR stack (~0xbcc73900). Reserve 64 KiB (mapped, not no-map)
+		 * so paging_init() PTEs, dynamic idm_reserved, and buddy pages
+		 * never reuse SP_EL3, while any adjacent initrd tail (<= 0xbcc72270
+		 * when bootm runs without initrd_high) remains safely mapped.
+		 */
+		uboot_el3_stack_reserved: buffer@bcc70000 {
+			reg = <0x0 0xbcc70000 0x0 0x00010000>;
+		};
+
+		secmon_reserved: buffer@bef80000 {
+			reg = <0x0 0xbef80000 0x0 0x01080000>;
+			no-map;
+		};
+	};
+
+	soc {
+		/*
+		 * Fallback hardware metadata for zte-pon-tools (vid=75 / 0x4b).
+		 * Keep vendor-neutral (no hardcoded optical_info_vendor) so runtime
+		 * I2C BOSA detection covers both GN28L96 (V1.0) and GN28L95 (V1.1).
+		 */
+		bdinfo@0 {
+			compatible = "zxic,zx279133-board", "zxic,zx-board";
+			board_info_id = <0x4b>;
+			board_info_name = "G100", "V1.0";
+			outerphy_desc_name = "", "phy_RTL8226", "";
+		};
+	};
+
+	keys {
+		compatible = "gpio-keys";
+
+		reset {
+			label = "reset";
+			linux,code = <KEY_RESTART>;
+			gpios = <&gpio1 10 GPIO_ACTIVE_LOW>;
+			debounce-interval = <60>;
+		};
+
+		wlan {
+			label = "wlan";
+			linux,code = <KEY_RFKILL>;
+			gpios = <&gpio0 1 GPIO_ACTIVE_LOW>;
+			debounce-interval = <60>;
+		};
+
+		led {
+			label = "led";
+			linux,code = <KEY_LIGHTS_TOGGLE>;
+			gpios = <&gpio0 6 GPIO_ACTIVE_LOW>;
+			debounce-interval = <60>;
+		};
+	};
+
+	/*
+	 * SFP cage management I2C (OEM vid=75: PON_I2C_SDA_SFP=gpio0.13,
+	 * PON_I2C_SCL_SFP=gpio0.14). ZX279132 has no hardware i2c1 block on
+	 * these pins; both are plain GPIO (mux=3) with on-board pull-ups.
+	 */
+	sfp_i2c: i2c-sfp {
+		compatible = "i2c-gpio";
+		sda-gpios = <&gpio0 13 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		scl-gpios = <&gpio0 14 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		i2c-gpio,delay-us = <5>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+	};
+
+	/*
+	 * Front SFP cage sharing Uni-SerDes Lane 1 / XMAC1 with RTL8221B via
+	 * TI HD3SS3212 (OEn=gpio1.13, SEL=gpio1.14).
+	 * NOTE: OEM PON_TX_SD_SFP (GPIO 55 = gpio3.7) conflicts with &spifc
+	 * pins 52..57 and MUST NOT be bound here.
+	 */
+	sfp_port: sfp {
+		compatible = "sff,sfp";
+		i2c-bus = <&sfp_i2c>;
+		mod-def0-gpios = <&gpio1 11 GPIO_ACTIVE_LOW>;
+		los-gpios = <&gpio3 2 GPIO_ACTIVE_HIGH>;
+		maximum-power-milliwatt = <2500>;
+	};
+};
+
+/*
+ * Pad drive/bias configuration words verified from OEM U-Boot (0x880033bc) and
+ * PINMUX[4] bits 10..13 (0x3c00, p4-8..p4-11) ensuring gpio4.5/gpio4.6 obey
+ * GPIO output mode for WIFI_3DOT3V / WIFI_1V instead of GE PHY hardware link-LED.
+ */
+&pinctrl {
+	zte,pad-cfg = <0x50 0x0148912a>,
+		      <0x54 0x04224521>,
+		      <0x64 0x01288522>,
+		      <0x68 0x0448910a>;
+
+	lanled_gpio_pins: lanled-gpio-pins {
+		function = "gpio";
+		pins = "p4-8", "p4-9", "p4-10", "p4-11";
+	};
+};
+
+&i2c0 {
+	status = "okay";
+};
+
+&usb2 {
+	status = "okay";
+};
+
+&mdio0 {
+	rtl8221b: ethernet-phy@1 {
+		compatible = "ethernet-phy-ieee802.3-c45";
+		reg = <0x1>;
+	};
+
+	phy10: ethernet-phy@a {
+		compatible = "ethernet-phy-ieee802.3-c22";
+		reg = <0xa>;
+	};
+};
+
+&mdio1 {
+	status = "disabled";
+};
+
+/*
+ * SFP-first configuration on XMAC1 / XPCS1 / Uni-SerDes Lane 1:
+ * HD3SS3212 SEL=HIGH routes Lane 1 straight to the SFP cage (sfp_port).
+ */
+&nppt {
+	/* SFP / 2.5G shared uplink is the WAN port (02_network: label "wan"). */
+	label = "wan";
+	phy-mode = "10gbase-r";
+	managed = "in-band-status";
+	sfp = <&sfp_port>;
+	zte,sfp-optional;
+};
+
+/*
+ * OEM vid=75 netport swport -> physical RJ45 silkscreen mapping:
+ *  - LAN1 = swport 2 (SMAC2 / port@2 / PHY 0xc)
+ *  - LAN2 = swport 3 (SMAC3 / port@3 / PHY 0xd)
+ *  - LAN3 = swport 0 (SMAC0 / port@0 / PHY 0xa)
+ *  - LAN4 = swport 1 (SMAC1 / port@1 / PHY 0xb)
+ *  - 2.5G = swport 5 (XMAC1 / &nppt  / RTL8221B PHY 0x1 -> wan)
+ */
+&direct_ge_ports {
+	port@0 {
+		reg = <0>;
+		phy-handle = <&phy10>;
+		phy-mode = "gmii";
+		label = "lan3";
+	};
+
+	port@1 {
+		label = "lan4";
+	};
+
+	port@2 {
+		label = "lan1";
+	};
+
+	port@3 {
+		label = "lan2";
+	};
+};
+
+&pon_port {
+	txp-gpios = <&gpio2 2 GPIO_ACTIVE_LOW>;
+	opsd-gpios = <&gpio2 1 GPIO_ACTIVE_LOW>;
+	zte,pri-i2c = <&i2c0>;
+};
+
+&gpio1 {
+	/* WLAN_RESET (GPIO 25 = gpio1.9): held in reset while Wi-Fi is disabled. */
+	wifi-perst-hog {
+		gpio-hog;
+		gpios = <9 GPIO_ACTIVE_HIGH>;
+		output-low;
+		line-name = "wifi-perst-enable";
+	};
+
+	/* BI_SWITCH_EN (GPIO 29 = gpio1.13): active-low HD3SS3212 OE enabled. */
+	bi-switch-en-hog {
+		gpio-hog;
+		gpios = <13 GPIO_ACTIVE_HIGH>;
+		output-low;
+		line-name = "bi-switch-en";
+	};
+
+	/*
+	 * BI_SWITCH_SEL (GPIO 30 = gpio1.14): TI HD3SS3212 2:1 SerDes mux on
+	 * Uni-SerDes Lane 1 (LOW = RTL8221B, HIGH = SFP cage; verified live
+	 * with 10G peer switch link-up/down).
+	 */
+	bi-switch-sel-hog {
+		gpio-hog;
+		gpios = <14 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "bi-switch-sel";
+	};
+};
+
+&gpio2 {
+	/* WIFI_1DOT8V (GPIO 35 = gpio2.3): powered off while Wi-Fi is disabled. */
+	wifi-1v8-hog {
+		gpio-hog;
+		gpios = <3 GPIO_ACTIVE_HIGH>;
+		output-low;
+		line-name = "wifi-1v8-enable";
+	};
+
+	/* BOB_CHIP_RESET (GPIO 38 = gpio2.6): active-low BOSA reset released high. */
+	bob-chip-reset-hog {
+		gpio-hog;
+		gpios = <6 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "bob-chip-reset";
+	};
+
+	/* PON_POWER_ON (GPIO 47 = gpio2.15): onboard BOSA supply enable. */
+	pon-power-hog {
+		gpio-hog;
+		gpios = <15 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "pon-power-on";
+	};
+};
+
+&gpio3 {
+	/* PON_VCCT_CTRL_SFP (GPIO 48 = gpio3.0): SFP cage 3.3V VCCT power enable. */
+	pon-vcct-ctrl-sfp-hog {
+		gpio-hog;
+		gpios = <0 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "pon-vcct-ctrl-sfp";
+	};
+};
+
+&gpio4 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&lanled_gpio_pins>;
+
+	/* WIFI_3DOT3V (GPIO 69 = gpio4.5): powered off while Wi-Fi is disabled. */
+	wifi-3v3-hog {
+		gpio-hog;
+		gpios = <5 GPIO_ACTIVE_HIGH>;
+		output-low;
+		line-name = "wifi-3v3-enable";
+	};
+
+	/* WIFI_1V (GPIO 70 = gpio4.6): powered off while Wi-Fi is disabled. */
+	wifi-1v0-hog {
+		gpio-hog;
+		gpios = <6 GPIO_ACTIVE_HIGH>;
+		output-low;
+		line-name = "wifi-1v0-enable";
+	};
+};
+
+&spifc {
+	spi-max-frequency = <104000000>;
+	status = "okay";
+
+	flash@0 {
+		compatible = "spi-nand";
+		reg = <0>;
+		partitions-only;
+		spi-max-frequency = <104000000>;
+		spi-tx-bus-width = <1>;
+		spi-rx-bus-width = <1>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "u-boot";
+				reg = <0x00000000 0x00300000>;
+				read-only;
+			};
+
+			partition@300000 {
+				label = "others";
+				reg = <0x00300000 0x00200000>;
+				read-only;
+			};
+
+			partition@500000 {
+				label = "parameter tags";
+				reg = <0x00500000 0x00200000>;
+				read-only;
+			};
+
+			partition@700000 {
+				label = "wlan";
+				reg = <0x00700000 0x00200000>;
+				read-only;
+			};
+
+			partition@900000 {
+				label = "usercfg";
+				reg = <0x00900000 0x00800000>;
+				read-only;
+			};
+
+			partition@1100000 {
+				label = "dbus";
+				reg = <0x01100000 0x00600000>;
+				read-only;
+			};
+
+			partition@1700000 {
+				label = "kernel";
+				reg = <0x01700000 0x01000000>;
+			};
+
+			partition@2700000 {
+				compatible = "linux,ubi";
+				label = "ubi";
+				reg = <0x02700000 0x1d500000>;
+			};
+
+			partition@1fc00000 {
+				label = "bbt_reserved";
+				reg = <0x1fc00000 0x00400000>;
+				read-only;
+			};
+		};
+	};
+};
+
+/* Wi-Fi PCIe0/PCIe1 + WOE temporarily disabled during SFP/2.5G bring-up. */
+&msi0 {
+	status = "disabled";
+};
+
+&pcie0 {
+	status = "disabled";
+};
+
+&msi1 {
+	status = "disabled";
+};
+
+&pcie1 {
+	status = "disabled";
+};
+
+&msi2 {
+	status = "disabled";
+};
+
+&pcie2 {
+	status = "disabled";
+};
+
+&woe {
+	memory-region = <&woe_ddr_reserved>;
+	status = "disabled";
+};

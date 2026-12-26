@@ -1,0 +1,13 @@
+{
+  "nand_page_size": 4096,
+  "stock_env_size": 262144,
+  "phy_rst_gpio": 36,
+  "phy_rst_active_low": 1,
+  "phy_rst_release_only": 1,
+  "lan1_mux_oe_gpio": 29,
+  "lan1_mux_sel_gpio": 30,
+  "lan1_mux_sel_val": 0,
+  "covers_variants": [
+    "ZTE ZXHN G100 (vid=75, ZX279132, 1 GiB DDR, 512 MiB 4K-page SPI-NAND)"
+  ]
+}

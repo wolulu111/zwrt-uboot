@@ -635,22 +635,25 @@ static noinline void tcp_close_slot(struct tcp_slot *s, const char *reason)
 static noinline void close_slots_by_port(u16 port);
 
 /*
- * Per-slot 128 KiB sliding-block SPI-NAND streaming cache in high DRAM:
- *   Base = ZWRT_STREAM_CACHE_BASE (0x8c000000) + slot_idx * 136 KiB
- *     [+0x00000 .. +0x01000): u16 good_blks[2048] (4 KiB bad-block-skipped physical map)
- *     [+0x01000 .. +0x21000): u8  blk_cache[128 KiB]
- *   Streams 0..256 MiB partitions/full-flash directly over HTTP with 0 B .bss increase!
+ * Per-slot sliding-block SPI-NAND streaming cache in high DRAM:
+ *   Base = ZWRT_STREAM_CACHE_BASE (0x8c000000) + slot_idx * (8 KiB + SPINAND_BLK_SIZE)
+ *     [+0x00000 .. +0x02000): u16 good_blks[4096] (8 KiB bad-block-skipped physical map)
+ *     [+0x02000 .. +0x02000+SPINAND_BLK_SIZE): u8 blk_cache[128/256 KiB]
  */
+#define ZWRT_STREAM_MAP_BYTES   0x00002000UL
+#define ZWRT_STREAM_SLOT_STRIDE (ZWRT_STREAM_MAP_BYTES + (ulong)SPINAND_BLK_SIZE)
+
 static inline u16 *slot_stream_blk_map(const struct tcp_slot *s)
 {
 	u32 idx = (u32)(s - g_slots);
-	return (u16 *)(ZWRT_STREAM_CACHE_BASE + (ulong)idx * 0x22000UL);
+	return (u16 *)(ZWRT_STREAM_CACHE_BASE + (ulong)idx * ZWRT_STREAM_SLOT_STRIDE);
 }
 
 static inline u8 *slot_stream_blk_buf(const struct tcp_slot *s)
 {
 	u32 idx = (u32)(s - g_slots);
-	return (u8 *)(ZWRT_STREAM_CACHE_BASE + 0x00001000UL + (ulong)idx * 0x22000UL);
+	return (u8 *)(ZWRT_STREAM_CACHE_BASE + ZWRT_STREAM_MAP_BYTES +
+		      (ulong)idx * ZWRT_STREAM_SLOT_STRIDE);
 }
 
 static noinline void nand_stream_copy(struct tcp_slot *s, u32 bpos, u8 *dst, u32 len)
@@ -975,6 +978,9 @@ static const char g_ub_chain_nul[] =
 #elif BOARD_MTD1_SIZE == 0x00200000U
 	"ub_ra=nand read 89200000 100000 40000\0"
 	"ub_rb=nand read 89200000 140000 40000\0"
+#elif BOARD_NAND_PAGE_SIZE == 4096U
+	"ub_ra=nand read 89200000 1c0000 40000\0"
+	"ub_rb=nand read 89200000 200000 40000\0"
 #else
 	"ub_ra=nand read 89200000 1c0000 40000\0"
 	"ub_rb=nand read 89200000 220000 40000\0"
@@ -2156,7 +2162,7 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 				}
 				if (!skip_for_heal) {
 					if (bpos + llen + 2U >= UBOOT_STOCK_ENV_SIZE) {
-						http_json_err(s, 400, "env > 128KiB");
+						http_json_err(s, 400, "env exceeds partition");
 						return;
 					}
 					memcpy(scratch + bpos, p, llen);
@@ -2193,7 +2199,8 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 		memcpy(scratch, &crc_le, 4);
 		zwrt_sha256_to_hex(scratch, UBOOT_STOCK_ENV_SIZE, g_staged_env_sha);
 		g_staged_env_valid = true;
-		oplog_add("ENV", "built 128KiB stock env.bin (crc=0x%08x, vars=%u)", g_staged_env_crc, cnt);
+		oplog_add("ENV", "built %uKiB stock env.bin (crc=0x%08x, vars=%u)",
+			  UBOOT_STOCK_ENV_SIZE / 1024U, g_staged_env_crc, cnt);
 
 		pos = snprintf(out, sizeof(out),
 			       "{\"ok\":true,\"size\":%u,\"crc32\":\"0x%08x\",\"sha256\":\"%s\","
@@ -2208,7 +2215,9 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 			http_json_err(s, 400, "build env.bin first");
 			return;
 		}
-		http_queue_download(s, "stock-env-128k.bin", (const void *)ZWRT_DUMP_SCRATCH_ADDR, UBOOT_STOCK_ENV_SIZE);
+		char env_fn[32];
+		snprintf(env_fn, sizeof(env_fn), "stock-env-%uk.bin", UBOOT_STOCK_ENV_SIZE / 1024U);
+		http_queue_download(s, env_fn, (const void *)ZWRT_DUMP_SCRATCH_ADDR, UBOOT_STOCK_ENV_SIZE);
 		return;
 	}
 
@@ -2253,10 +2262,10 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 			"{\"ok\":true,\"mode\":\"fenced-" BOARD_SLUG "\",\"part_source\":\"%s\",\"part_seq\":%u,"
 			"\"guard\":\"LOCKED [0x00000000.." BOARD_FENCE_START_STR ") | FENCED [" BOARD_FENCE_START_STR "..0x%08x)\","
 			"\"model\":\"%s\",\"id\":\"%02x:%02x:%02x\",\"size_mib\":%u,"
-			"\"block_kib\":128,\"page_b\":2048,\"timing\":\"0x%08x\",\"parts\":[",
+			"\"block_kib\":%u,\"page_b\":%u,\"timing\":\"0x%08x\",\"parts\":[",
 			is_cust ? "custom-ZWPT" : BOARD_LAYOUT_NAME, pt.seq, zx_spifc_fence_end(),
 			fi->model ?: "SPI-NAND", fi->id[0], fi->id[1], fi->id[2],
-			fi->size_mib, fi->spifc_timing);
+			fi->size_mib, SPINAND_BLK_SIZE / 1024U, SPINAND_PAGE_SIZE, fi->spifc_timing);
 		for (i = 0; i < (int)BOARD_RO_PART_COUNT; i++) {
 			if (g_board_ro_parts[i].offset >= 0x0ff00000U)
 				has_dts_bbt_part = true;
@@ -2272,7 +2281,11 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 		}
 		pos += snprintf(out + pos, sizeof(out) - pos,
 			",{\"name\":\"uboot-g76m-meta\",\"off\":\"0x%08x\",\"size\":%u,\"policy\":\"FENCED-META\"}",
+#if ZWRT_USE_MTD1_CFG_POOL
+			ZWRT_CFG_POOL_OFF, ZWRT_CFG_POOL_SIZE);
+#else
 			ZWRT_BOOTMETA_OFF, ZWRT_BOOTMETA_SIZE);
+#endif
 		if (fi->has_tail_bbt && !has_dts_bbt_part) {
 			pos += snprintf(out + pos, sizeof(out) - pos,
 				",{\"name\":\"bbt-tail\",\"off\":\"0x0ff00000\",\"size\":1048576,\"policy\":\"LOCKED\"}");
@@ -2324,7 +2337,7 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 			done += chunk;
 		}
 		if (want_oob) {
-			oob_len = min_t(u32, fi->oob_size ?: 64U, 128U);
+			oob_len = min_t(u32, fi->oob_size ?: 64U, 256U);
 			if (zx_spifc_read_page_raw(page, oob_buf, SPINAND_PAGE_SIZE, oob_len, NULL))
 				oob_len = 0;
 		}
@@ -2725,7 +2738,7 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 			sz  = parse_u32_auto(len_s);
 			if ((off & (SPINAND_BLK_SIZE - 1)) || (sz & (SPINAND_BLK_SIZE - 1)) ||
 			    sz == 0 || off >= ZWRT_FLASH_TOTAL || sz > (ZWRT_FLASH_TOTAL - off)) {
-				http_json_err(s, 400, "need 128K align");
+				http_json_err(s, 400, "need block align");
 				return;
 			}
 			snprintf(fname, sizeof(fname), BOARD_SLUG "-0x%08x-0x%x.bin", off, sz);

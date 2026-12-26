@@ -13,21 +13,19 @@
 1. **原厂 Stage-1 / Stage-2 一字节不动**
    - 安装器与 U-Boot 内置硬件级写栅栏，**严格禁止擦写 `[0x000000 .. Slot A)` 区域**。
    - 仅利用引导分区尾部原本全 `0xFF` 的剩余空间放置双备份 `.uimg`（Slot A + Slot B）和 `G76P`/`ZWPT` 零磨损配置池。
-2. **自动对齐三种中兴引导分区布局**
+2. **自动对齐四种中兴引导分区布局**
 
    | 布局 | 分区大小 | Slot A (256 KiB) | Slot B (256 KiB) | 配置池 (`G76P`/`ZWPT`) | 原厂 Env | 典型机型 |
    | --- | --- | --- | --- | --- | --- | --- |
    | `3m` | 3 MiB | `0x1c0000` | `0x220000` | `0x2a0000` (384 KiB) | `0x280000` (128 KiB) | G7615AV5 / G7615V2 / G7615 / F7615MV3 等 |
+   | `3m-4k` | 3 MiB (4K/256K) | `0x1c0000` | `0x200000` | `0x2c0000` (256 KiB) | `0x280000` (256 KiB) | ZTE ZXHN G100（512 MiB 4K 页 / 256K 块 SPI-NAND） |
    | `2m-512k` | 2 MiB | `0x0e0000` | `0x120000` | `0x160000` (128 KiB) | `0x180000` (512 KiB) | Star SG350H 等（自动识别 512 KiB Env） |
    | `2m` | 2 MiB | `0x100000` | `0x140000` | `0x1a0000` (384 KiB) | `0x180000` (128 KiB) | 2 MiB + 128 KiB Env 机型 |
 
-3. **原厂 Env 完整保留 + 保底自动回退**
+3. **原厂 Env 完整保留 + 保底自动回退（含 `bootzpon` 机型自动无感冷启）**
    - 自动扫描原厂 Env CRC32，**100% 原样保留 MAC、SN、`mtdparts` 等全部原厂变量**。
-   - 自动保存原始 `bootcmd` 到 `ub_orig_bootcmd`，并将 `bootcmd` 设为：
-     ```text
-     bootcmd=run ub_boot;<你原本的 bootcmd>
-     ```
-   - 链式加载同时兼容新版中兴 **`U-Boot V3.0.6+`（`mtd read` + `bootm go wps`）** 与旧版 **`V2.0.x`（`nand read` + `go 81000000 wps`）** 双路自动回退；即便双槽全部失效，也会自动继续执行 `<原厂 bootcmd>` 无缝启动原有系统。
+   - **常规机型**：自动保存原始 `bootcmd` 到 `ub_orig_bootcmd`，并将 `bootcmd` 设为 `run ub_boot;<原厂 bootcmd>`，兼容 V3.0.6+ (`mtd read` + `bootm go wps`) 与 V2.0.x (`nand read` + `go 81000000 wps`) 双路回退。
+   - **`bootzpon` 机型（如 ZX279132 G100）**：原厂 Stage-2 倒计时硬编码调用 `bootzpon` 且校验 `bootcmd` 前缀；安装器自动校验 Stage-1 `K*1024` 部分验签、`BTL#` 救砖及 Stage-2 `ADRP+ADD` / `cmd_tbl_t` / `Elf64_Rela` 唯一性后，保持原厂 `bootcmd`、Block 0 与 `[0x40000..0x40800)` 签名尾 **0 字节改动**，自动写入 22 字节 `run o;bootzpon` 分发钩子与全套 Env（`ub_ra`/`ub_rb`/`ub_v`/`ub_l`/`ub_go`/`ub_a`/`ub_b`/`o=run ub_a; run ub_b`/`bootdelay=3`），下一次重启即自动进入 ZWRT U-Boot，并支持 `--uninstall` / `--rollback` 一键无损还原。
 4. **断电安全写序 + 6 重安全门禁**
    - 刷写前先做：DT `compatible` / SoC (`133s`/`132s`) 防错板校验 → 全分区坏块扫描 → Stage-2 边界校验 → 外源脏数据防撞 → 强制全量备份并读回比对。
    - 安装写序严格遵循 **`Slot B → Slot A → Env`**（Env 最后切换，中途断电原厂引导不受任何影响），每块擦写后立即读回比对，结束再做全分区逐字节 `memcmp`。
@@ -381,12 +379,14 @@ python3 tools/zwrt_zte/test_zwrt_uboot_host.py "out/u-boot-zwrt-${SLUG}.uimg"
 
 ---
 
-## 七、支持机型矩阵与验证状态说明（共 29 款 PON ONU + 2 款通用探针 = 60 个构建目标）
+## 七、支持机型矩阵与验证状态说明（共 31 款 PON ONU + 2 款通用探针 = 64 个构建目标）
 
 - **✅ 已实机完整验证（可直接使用单文件安装器 `--flash`）**：
+  - `ZTE ZXHN G100`（`zte_g100`：`ZX279132` + 512 MiB 4K 页 / 256K 块 `HYF4GQ4UAACBE` SPI-NAND + `3m-4k` + `HD3SS3212` SerDes Mux `MDIO0 RTL8221B@1` 2.5G + 4×1G + `16M kernel + 469M ubi`）：单文件安装器 `zwrt-uboot-install-g100` 自动写入双槽、22B `bootzpon` 分发钩子与全套 Env（`ub_a`/`ub_b`/`o`/`bootdelay=3`），断电冷启直进二段、WebUI 双槽自更新、2.5G/1G 网络与 Linux 7.3.10 引导全通过。
   - `ZTE ZXHN G7615AV5`（`zte_g7615av5`：`ZX279133` + SPI-NAND + `3m` + `ZX279201` + `MDIO0 RTL8221B@1` 2.5G + 3×1G）：单文件安装器刷写、按键/远程打断、`zwrtip`、2.5G/1G 全网口 HTTP/DHCP/Telnet 与正常链式引导 Linux 全通过。
   - `ZTE ZXHN F7005MV3`（`zte_f7005mv3`：`ZX279133` + SPI-NAND + `3m` + 直连 `MDIO0 RTL8221B@1` 2.5G + 3×1G）：单文件安装器刷写、WebUI Failsafe 恢复、网络与正常引导 Linux 全通过。
   - `Star SG350H`（`zte_sg350h`：`ZX279133` + 256 MiB Kioxia Denali 并行 NAND + `2m-512k` + `MDIO1 GPY211C@7` 2.5G + 3×1G + `mtd-concat`）：单文件安装器刷写、`Reset` 键 / TTL 串口打断、2.5G LAN1 与千兆 LAN2~4 全通、`zwrtip`/WebUI 双槽更新持久化、PSCI Stage-2 捕获与正常引导 Linux 全通过。
+  - `Skyworth SK-D849L`（`zte_sk_d849l`：`ZX279133` + 256 MiB `W25N02KVZEIR` SPI-NAND + `2m` + **4× 内部 GE PHY `0x0a..0x0d`（MDIO0），无 2.5G 外置 PHY**，`has_ext_lan1=0` / `has_ge_port0=1` / `gephy_led_polar_inv=1`，12 路 GPIO LED，reset(IO0) + WPS(IO23) 键）：单文件安装器双槽刷写（原厂 S1/S2 不动）、冷启内置 GE 网口通信、Web/Telnet 与链式引导原厂 4.19.136 Linux（自动启用 `zxic,zx-spifc` 挂载 15 个动态分区）全通过。
 
 - **🧪 已按同族硬件推演适配并通过编译/宿主仿真，待真机 TTL 内存首测反馈**：
   > **⚠️ 未经实机证实的机器请务必优先由有 TTL 串口的条件按「四、TTL 串口零风险测试教程」执行 `tftpboot 0x81000000` 纯内存测试（0 字节写 Flash）**，确认 Flash 识别、全网口/WebUI 与引导 Linux 均正常后再执行 `--flash`；若已刷入但无法进 Web，按 **「四.5」** 在原厂 U-Boot TTL 读取 `ub_orig_bootcmd` 即可秒级还原。

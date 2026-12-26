@@ -1,0 +1,8 @@
+{
+  "ext_phy_mdio_bus": 255,
+  "has_ext_lan1": 0,
+  "gephy_led_polar_inv": 1,
+  "covers_variants": [
+    "Skyworth SK-D849L (vid=0, TDY09 V1.0, 4x GE, no external 2.5G PHY)"
+  ]
+}

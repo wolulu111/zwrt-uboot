@@ -26,6 +26,7 @@
 #define BOARD_HAS_GE_PORT0        0
 #define BOARD_GE_PORT0_LAN        1U
 #define BOARD_SECMON_START        0x9ff70000UL
+#define BOARD_RECOVERY_RESET_ONLY 1
 #define BOARD_SFC_CS_OFF          0x2cUL
 #define BOARD_SFC_CS_MASK         0x20000000U
 #define BOARD_HAS_ZX279201        0

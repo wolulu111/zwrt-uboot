@@ -141,10 +141,13 @@ static struct mm_region zx27913x_mem_map[] = {
 		.attrs = PTE_BLOCK_MEMTYPE(MT_NORMAL) | PTE_BLOCK_INNER_SHARE,
 	},
 	{
-		/* Top 32 MiB [0x9e000000..0xa0000000) mapped XN + Non-Cached to prevent EL2 prefetch into secmon */
+		/* Top carveout [0x9e000000..BOARD_DRAM_TOP) mapped XN + Non-Cached to prevent
+		 * EL2/EL3 prefetch into secmon while allowing safe PSCI/FDT/cookie inspection
+		 * on both 512 MiB (0xa0000000) and 1 GiB (0xc0000000) boards.
+		 */
 		.virt  = 0x9e000000UL,
 		.phys  = 0x9e000000UL,
-		.size  = 0x02000000UL,
+		.size  = BOARD_DRAM_TOP - 0x9e000000UL,
 		.attrs = PTE_BLOCK_MEMTYPE(MT_NORMAL_NC) | PTE_BLOCK_NON_SHARE |
 			 PTE_BLOCK_PXN | PTE_BLOCK_UXN,
 	},
@@ -584,6 +587,14 @@ static void zx_board_apply_pinctrl_and_phy_release(void)
 		}
 	}
 #endif
+#if BOARD_LAN1_MUX_OE_GPIO >= 0
+	/* Enable SerDes differential mux (e.g. G100 TI HD3SS3212 OE_N = LOW) */
+	zx_gpio_set_output((unsigned int)BOARD_LAN1_MUX_OE_GPIO, 0);
+#endif
+#if BOARD_LAN1_MUX_SEL_GPIO >= 0
+	/* Route shared SerDes lane to external 2.5G RJ45 PHY (SEL = 0 on G100) */
+	zx_gpio_set_output((unsigned int)BOARD_LAN1_MUX_SEL_GPIO, BOARD_LAN1_MUX_SEL_VAL);
+#endif
 }
 #endif
 
@@ -681,6 +692,13 @@ static void zwrt_register_runtime_key(const char *nm, unsigned int gpio, bool ac
 {
 	u32 i;
 
+#if BOARD_RECOVERY_RESET_ONLY
+	/* Board profile explicitly limits recovery polling to reset/restore keys
+	 * (e.g. WPS GPIO floats/straps low at boot in both DTS and stock FDT).
+	 */
+	if (!zwrt_ci_match_any(nm, "reset\0restore\0"))
+		return;
+#endif
 	if (gpio >= 80U || (gpio == 0U && zwrt_gpio0_key_blocked()))
 		return;
 	if (zx_pinctrl_mux_gpio(gpio) != 0)
@@ -727,17 +745,17 @@ static void zwrt_discover_stock_fdt(void)
 	if (g_key_gpio >= 0)
 		zwrt_register_runtime_key("reset", (unsigned int)g_key_gpio, g_key_active_low);
 
-	if (zwrt_check_fdt_cand(0x9ee4fc30UL)) {
+	if (BOARD_DRAM_TOP == 0xa0000000UL && zwrt_check_fdt_cand(0x9ee4fc30UL)) {
 		g_stock_fdt = (const void *)0x9ee4fc30UL;
 	} else {
-		for (addr = 0x9e000000UL; addr + 0x1000UL <= BOARD_SECMON_START; addr += 4UL) {
+		for (addr = BOARD_DRAM_TOP_RSV; addr + 0x1000UL <= BOARD_SECMON_START; addr += 4UL) {
 			if (zwrt_check_fdt_cand(addr)) {
 				g_stock_fdt = (const void *)addr;
 				break;
 			}
 		}
 		if (!g_stock_fdt && current_el() == 3) {
-			for (addr = BOARD_SECMON_START; addr + 0x1000UL <= 0xa0000000UL; addr += 4UL) {
+			for (addr = BOARD_SECMON_START; addr + 0x1000UL <= BOARD_DRAM_TOP; addr += 4UL) {
 				if (zwrt_check_fdt_cand(addr)) {
 					g_stock_fdt = (const void *)addr;
 					break;
@@ -745,7 +763,8 @@ static void zwrt_discover_stock_fdt(void)
 			}
 		}
 		if (!g_stock_fdt) {
-			for (addr = 0x9c000000UL; addr + 0x1000UL <= 0x9e000000UL; addr += 4UL) {
+			for (addr = BOARD_DRAM_TOP - 0x04000000UL;
+			     addr + 0x1000UL <= BOARD_DRAM_TOP_RSV; addr += 4UL) {
 				if (zwrt_check_fdt_cand(addr)) {
 					g_stock_fdt = (const void *)addr;
 					break;

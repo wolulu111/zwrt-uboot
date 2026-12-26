@@ -71,11 +71,14 @@ BOARD_ORDER = [
     "sk_d840n",
     "sk_d841n",
     "sk_d847n",
+    "sk_d849l",
     # ZX279132 3m boards
     "g7615",
     "g7615a",
     "cmdc_hx5_fm1pro",
     "zte_hx5_fm1pro",
+    # ZX279132 1 GiB DDR / 512 MiB 4K-page SPI-NAND
+    "g100",
 ]
 
 
@@ -250,14 +253,27 @@ def parse_one_board(dts_path: str, include_dirs: list, colliding_models: set, ov
     compat_list = [x.decode("utf-8") for x in root["props"]["compatible"].rstrip(b"\x00").split(b"\x00") if x]
     soc_upper = "ZX279132" if is_132 else "ZX279133"
 
-    # Reserved memory: detect lowest EL3 TrustZone / PSCI monitor carveout >= 0x9e000000
-    secmon_start = 0x9ef80000 if is_132 else 0x9ff70000
+    # Physical DRAM top from /memory@80000000 (default 512 MiB = 0xa0000000; 1 GiB = 0xc0000000)
+    dram_top = 0xa0000000
+    mem_node = root["children"].get("memory@80000000") or root["children"].get("memory")
+    if mem_node and "reg" in mem_node["props"] and len(mem_node["props"]["reg"]) >= 16:
+        _, m_base, _, m_sz = struct.unpack(">4I", mem_node["props"]["reg"][:16])
+        if m_base == 0x80000000 and m_sz >= 0x20000000:
+            dram_top = m_base + m_sz
+    if "dram_top" in ovr:
+        dram_top = int(str(ovr["dram_top"]), 0)
+
+    # Reserved memory: detect lowest EL3 TrustZone / PSCI monitor carveout in top 32 MiB
+    secmon_win = dram_top - 0x02000000
+    secmon_start = (dram_top - 0x01080000) if is_132 else (dram_top - 0x00090000)
     if "reserved-memory" in root["children"]:
         for rn, rnode in root["children"]["reserved-memory"]["children"].items():
             if "reg" in rnode["props"] and len(rnode["props"]["reg"]) >= 16:
                 _, r_lo, _, r_sz = struct.unpack(">4I", rnode["props"]["reg"][:16])
-                if r_lo >= 0x9e000000 and r_lo < secmon_start:
+                if secmon_win <= r_lo < secmon_start:
                     secmon_start = r_lo
+    if "secmon_start" in ovr:
+        secmon_start = int(str(ovr["secmon_start"]), 0)
 
     soc = root["children"]["soc"]
     bds = find_nodes_by_compat(root, "zx-board")
@@ -569,7 +585,7 @@ def parse_one_board(dts_path: str, include_dirs: list, colliding_models: set, ov
         ro_hole_start = 0
         ro_hole_end = 0
         has_dedicated_bootmeta = 0
-        bootmeta_off = 0x002a0000
+        bootmeta_off = 0x002c0000 if int(ovr.get("nand_page_size", 2048)) == 4096 else 0x002a0000
         ro_parts_list = [p for p in ro_parts_list if p["name"] != "bootmeta"]
     elif ded_bm:
         has_dedicated_bootmeta = 1
@@ -628,6 +644,12 @@ def parse_one_board(dts_path: str, include_dirs: list, colliding_models: set, ov
         "banner_name": banner_name,
         "prompt": f"{prompt_upper}-UBoot> ",
         "secmon_start": secmon_start,
+        "dram_top": dram_top,
+        "lan1_mux_oe_gpio": int(ovr.get("lan1_mux_oe_gpio", -1)),
+        "lan1_mux_sel_gpio": int(ovr.get("lan1_mux_sel_gpio", -1)),
+        "lan1_mux_sel_val": int(ovr.get("lan1_mux_sel_val", 0)),
+        "recovery_reset_only": 1 if ovr.get("recovery_reset_only") else 0,
+        "gephy_led_polar_inv": 1 if ovr.get("gephy_led_polar_inv") else 0,
         "sfc_cs_off": sfc_cs_off,
         "sfc_cs_mask": sfc_cs_mask,
         "has_zx279201": has_zx279201,
@@ -708,6 +730,12 @@ def make_probe_board(is_132: int) -> dict:
         "banner_name": f"{soc_tag}-probe {soc_upper} [PROBE-RO]",
         "prompt": f"ZWRT-{'132' if is_132 else '133'}-PROBE> ",
         "secmon_start": 0x9ef80000 if is_132 else 0x9ff70000,
+        "dram_top": 0xa0000000,
+        "lan1_mux_oe_gpio": -1,
+        "lan1_mux_sel_gpio": -1,
+        "lan1_mux_sel_val": 0,
+        "recovery_reset_only": 0,
+        "gephy_led_polar_inv": 0,
         "sfc_cs_off": 0x3c if is_132 else 0x2c,
         "sfc_cs_mask": 0x20000000,
         "has_zx279201": 0 if is_132 else 1,
@@ -1042,6 +1070,19 @@ def emit_one_profile_header(b: dict) -> str:
         f'#define BOARD_HAS_GE_PORT0        {b["has_ge_port0"]}',
         f'#define BOARD_GE_PORT0_LAN        {b["ge0_silk_lan"]}U',
         f'#define BOARD_SECMON_START        0x{b["secmon_start"]:08x}UL',
+    ])
+    if b.get("dram_top", 0xa0000000) != 0xa0000000:
+        out.append(f'#define BOARD_DRAM_TOP            0x{b["dram_top"]:08x}UL')
+    if b.get("lan1_mux_oe_gpio", -1) >= 0:
+        out.append(f'#define BOARD_LAN1_MUX_OE_GPIO    ({b["lan1_mux_oe_gpio"]})')
+    if b.get("lan1_mux_sel_gpio", -1) >= 0:
+        out.append(f'#define BOARD_LAN1_MUX_SEL_GPIO   ({b["lan1_mux_sel_gpio"]})')
+        out.append(f'#define BOARD_LAN1_MUX_SEL_VAL    {b.get("lan1_mux_sel_val", 0)}')
+    if b.get("recovery_reset_only", 0):
+        out.append("#define BOARD_RECOVERY_RESET_ONLY 1")
+    if b.get("gephy_led_polar_inv", 0):
+        out.append("#define BOARD_GEPHY_LED_POLAR_INV 1")
+    out.extend([
         f'#define BOARD_SFC_CS_OFF          0x{b["sfc_cs_off"]:02x}UL',
         f'#define BOARD_SFC_CS_MASK         0x{b["sfc_cs_mask"]:08x}U',
         f'#define BOARD_HAS_ZX279201        {b["has_zx279201"]}',
@@ -1242,6 +1283,27 @@ struct zwrt_part_desc {
 #endif
 #ifndef BOARD_GE_PORT0_LAN
 #define BOARD_GE_PORT0_LAN        1U
+#endif
+#ifndef BOARD_DRAM_TOP
+#define BOARD_DRAM_TOP            0xa0000000UL
+#endif
+#ifndef BOARD_DRAM_TOP_RSV
+#define BOARD_DRAM_TOP_RSV        (BOARD_DRAM_TOP - 0x02000000UL)
+#endif
+#ifndef BOARD_LAN1_MUX_OE_GPIO
+#define BOARD_LAN1_MUX_OE_GPIO    (-1)
+#endif
+#ifndef BOARD_LAN1_MUX_SEL_GPIO
+#define BOARD_LAN1_MUX_SEL_GPIO   (-1)
+#endif
+#ifndef BOARD_LAN1_MUX_SEL_VAL
+#define BOARD_LAN1_MUX_SEL_VAL    0
+#endif
+#ifndef BOARD_RECOVERY_RESET_ONLY
+#define BOARD_RECOVERY_RESET_ONLY 0
+#endif
+#ifndef BOARD_GEPHY_LED_POLAR_INV
+#define BOARD_GEPHY_LED_POLAR_INV 0
 #endif
 
 #endif /* _ZWRT_BOARD_PROFILES_H_ */

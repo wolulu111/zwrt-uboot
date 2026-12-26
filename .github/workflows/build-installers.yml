@@ -1,0 +1,106 @@
+name: Build ZWRT U-Boot & Installers
+
+on:
+  workflow_dispatch:
+    inputs:
+      boards:
+        description: "Space-separated board slugs (e.g. g7615av5 sk_d840l sk_d849l g100)"
+        required: true
+        default: "g7615av5 sk_d840l"
+      include_probe:
+        description: "Also build per-board read-only *_probe targets"
+        required: false
+        type: boolean
+        default: true
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/build-installers.yml
+
+permissions:
+  contents: read
+
+env:
+  CROSS_COMPILE: aarch64-linux-gnu-
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc bison flex \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu libc6-dev-arm64-cross \
+            libssl-dev libgnutls28-dev uuid-dev swig device-tree-compiler \
+            python3 python3-dev python3-setuptools python3-pyelftools
+
+      - name: Verify board profile generator reproducibility
+        run: |
+          set -euxo pipefail
+          python3 tools/zwrt_zte/zwrt_dts_to_uboot.py --uboot-root .
+          git diff --exit-code
+
+      - name: Build U-Boot images
+        env:
+          BOARDS_INPUT: ${{ inputs.boards || 'g7615av5 sk_d840l' }}
+          INCLUDE_PROBE: ${{ inputs.include_probe == false && '0' || '1' }}
+        run: |
+          set -euxo pipefail
+          read -r -a SLUGS <<< "$BOARDS_INPUT"
+          TARGETS=()
+          for slug in "${SLUGS[@]}"; do
+            TARGETS+=("$slug")
+            if [[ "$INCLUDE_PROBE" == "1" && "$slug" != *_probe && -f "configs/zte_${slug}_probe_defconfig" ]]; then
+              TARGETS+=("${slug}_probe")
+            fi
+          done
+          mkdir -p out
+          BOARDS_FILTER="${TARGETS[*]}" bash tools/zwrt_zte/build_all_zwrt_zte.sh out
+          ls -lh out/*.uimg out/zwrt-bootctl-linux-arm64
+
+      - name: Run host regression tests
+        run: |
+          set -euxo pipefail
+          python3 tools/zwrt_zte/test_zwrt_uboot_host.py out/*.uimg
+
+      - name: Build static ARM64 installers
+        env:
+          BOARDS_INPUT: ${{ inputs.boards || 'g7615av5 sk_d840l' }}
+        run: |
+          set -euxo pipefail
+          read -r -a SLUGS <<< "$BOARDS_INPUT"
+          for slug in "${SLUGS[@]}"; do
+            [[ "$slug" == *_probe ]] && continue
+            uimg="$(ls -1 out/${slug}-zx27913*-uboot*.uimg 2>/dev/null | head -n 1 || true)"
+            test -s "$uimg"
+            bash tools/zwrt_zte/build_installer.sh \
+              --board "$slug" \
+              --cc "${CROSS_COMPILE}gcc" \
+              "$uimg" \
+              "out/zwrt-uboot-install-${slug}"
+            file "out/zwrt-uboot-install-${slug}"
+          done
+          (
+            cd out
+            shopt -s nullglob
+            files=(*.uimg zwrt-uboot-install-* zwrt-bootctl-linux-arm64)
+            sha256sum "${files[@]}" > SHA256SUMS.txt
+          )
+          cat out/SHA256SUMS.txt
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-uboot-artifacts
+          path: |
+            out/*.uimg
+            out/*.sym
+            out/zwrt-uboot-install-*
+            out/zwrt-bootctl-linux-arm64
+            out/SHA256SUMS.txt
+          if-no-files-found: error

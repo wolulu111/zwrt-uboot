@@ -39,7 +39,7 @@
 #define BOARD_GE_PORT2_LAN        3U
 #define BOARD_GE_PORT3_LAN        4U
 #define BOARD_PHY_RST_GPIO        (17)
-#define BOARD_PHY_RST_ACTIVE_LOW  0
+#define BOARD_PHY_RST_ACTIVE_LOW  1
 #define BOARD_PHY_RST_REL_ONLY    0
 #define BOARD_LED_IS_SR           0
 #define BOARD_SR_DATA_GPIO        23U

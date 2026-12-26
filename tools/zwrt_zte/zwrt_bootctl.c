@@ -25,11 +25,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define SPINAND_PAGE_SIZE     2048U
-#define SPINAND_BLK_SIZE      0x20000U
-#define SPINAND_PAGES_PER_BLK 64U
+#define SPINAND_DEF_PAGE_SIZE 2048U
+#define SPINAND_MAX_PAGE_SIZE 4096U
+#define SPINAND_DEF_BLK_SIZE  0x20000U
 #define ZWRT_BOOTMETA_SIZE    0x100000U
-#define ZWRT_ZWBM_BLKS        4U
+#define ZWRT_ZWBM_MAX_BLKS    4U
 #define FDT_MAGIC_BE          0xd00dfeedU
 
 struct zwbm_record {
@@ -174,10 +174,33 @@ struct mtd_target {
 	char     label[64];
 	uint32_t part_size;
 	uint32_t erasesize;
+	uint32_t writesize;
 	uint32_t bm_rel_off;
+	uint32_t bm_blks;
 	bool     dedicated_bm;
 	bool     is_regular_file;
 };
+
+static uint32_t target_pages_per_blk(const struct mtd_target *t)
+{
+	uint32_t ps = t->writesize ? t->writesize : SPINAND_DEF_PAGE_SIZE;
+	uint32_t eb = t->erasesize ? t->erasesize : SPINAND_DEF_BLK_SIZE;
+	return eb / ps;
+}
+
+static uint32_t target_bm_blks(const struct mtd_target *t)
+{
+	if (t->bm_blks)
+		return t->bm_blks;
+	uint32_t eb = t->erasesize ? t->erasesize : SPINAND_DEF_BLK_SIZE;
+	uint32_t avail = (t->part_size > t->bm_rel_off) ? ((t->part_size - t->bm_rel_off) / eb) : 0U;
+	uint32_t cap = ZWRT_BOOTMETA_SIZE / eb;
+	if (cap > ZWRT_ZWBM_MAX_BLKS)
+		cap = ZWRT_ZWBM_MAX_BLKS;
+	if (avail < cap)
+		cap = avail;
+	return cap ? cap : 1U;
+}
 
 static bool block_is_bad(int fd, bool is_file, uint32_t off)
 {
@@ -188,14 +211,17 @@ static bool block_is_bad(int fd, bool is_file, uint32_t off)
 	return ioctl(fd, MEMGETBADBLOCK, &loff) > 0;
 }
 
-static int erase_one_block(int fd, bool is_file, uint32_t off, uint32_t erasesize)
+static int erase_one_block(int fd, bool is_file, uint32_t off, uint32_t erasesize, uint32_t writesize)
 {
 	if (is_file) {
-		uint8_t ff[SPINAND_PAGE_SIZE];
+		uint8_t ff[SPINAND_MAX_PAGE_SIZE];
+		uint32_t step = writesize ? writesize : SPINAND_DEF_PAGE_SIZE;
 		uint32_t done;
-		memset(ff, 0xff, sizeof(ff));
-		for (done = 0; done < erasesize; done += SPINAND_PAGE_SIZE) {
-			if (pwrite(fd, ff, sizeof(ff), (off_t)(off + done)) != (ssize_t)sizeof(ff))
+		if (step > sizeof(ff))
+			step = sizeof(ff);
+		memset(ff, 0xff, step);
+		for (done = 0; done < erasesize; done += step) {
+			if (pwrite(fd, ff, step, (off_t)(off + done)) != (ssize_t)step)
 				return -errno;
 		}
 		return 0;
@@ -235,20 +261,22 @@ static int discover_mtd_target(const char *proc_mtd_path, struct mtd_target *out
 		memcpy(name, q1 + 1, (size_t)(q2 - q1 - 1));
 		name[q2 - q1 - 1] = '\0';
 
-		if (!strcmp(name, "bootmeta") && sz >= ZWRT_ZWBM_BLKS * SPINAND_BLK_SIZE) {
+		if (!strcmp(name, "bootmeta") && er > 0 && sz >= er) {
 			fclose(fp);
 			snprintf(out->dev_path, sizeof(out->dev_path), "/dev/mtd%d", idx);
 			snprintf(out->label, sizeof(out->label), "%s", name);
 			out->part_size    = sz;
-			out->erasesize    = er ? er : SPINAND_BLK_SIZE;
+			out->erasesize    = er ? er : SPINAND_DEF_BLK_SIZE;
+			out->writesize    = (out->erasesize >= 0x40000U) ? 4096U : SPINAND_DEF_PAGE_SIZE;
 			out->bm_rel_off   = 0U;
 			out->dedicated_bm = true;
+			out->bm_blks      = target_bm_blks(out);
 			return 0;
 		}
 		if (!strcmp(name, "kernel") && kern_idx < 0) {
 			kern_idx   = idx;
 			kern_sz    = sz;
-			kern_erase = er ? er : SPINAND_BLK_SIZE;
+			kern_erase = er ? er : SPINAND_DEF_BLK_SIZE;
 		} else if (!strcmp(name, "kernel1") || !strcmp(name, "kernel2")) {
 			saw_oem_kernel1 = true;
 		} else if (!strcmp(name, "ubi")) {
@@ -263,8 +291,10 @@ static int discover_mtd_target(const char *proc_mtd_path, struct mtd_target *out
 		snprintf(out->label, sizeof(out->label), "kernel");
 		out->part_size    = kern_sz;
 		out->erasesize    = kern_erase;
+		out->writesize    = (kern_erase >= 0x40000U) ? 4096U : SPINAND_DEF_PAGE_SIZE;
 		out->bm_rel_off   = kern_sz - ZWRT_BOOTMETA_SIZE;
 		out->dedicated_bm = false;
+		out->bm_blks      = target_bm_blks(out);
 		return 0;
 	}
 	if (saw_oem_kernel1)
@@ -289,15 +319,16 @@ static bool check_live_kernel_overlap(int fd, const struct mtd_target *t, uint32
 		return false;
 
 	/* Read first 64 KiB skip-bad from start of kernel partition to inspect FIT / ZXBOOT */
-	while (off < t->bm_rel_off && got < sizeof(hdr)) {
+	uint32_t ps = t->writesize ? t->writesize : SPINAND_DEF_PAGE_SIZE;
+	while (off < t->bm_rel_off && got + ps <= sizeof(hdr)) {
 		if ((off % t->erasesize) == 0 && block_is_bad(fd, t->is_regular_file, off)) {
 			off += t->erasesize;
 			continue;
 		}
-		if (pread(fd, hdr + got, SPINAND_PAGE_SIZE, (off_t)off) != (ssize_t)SPINAND_PAGE_SIZE)
+		if (pread(fd, hdr + got, ps, (off_t)off) != (ssize_t)ps)
 			return true; /* fail-closed on read error */
-		got += SPINAND_PAGE_SIZE;
-		off += SPINAND_PAGE_SIZE;
+		got += ps;
+		off += ps;
 	}
 	if (got < 4096U)
 		return true;
@@ -318,9 +349,10 @@ static bool check_live_kernel_overlap(int fd, const struct mtd_target *t, uint32
 	if (kspan > t->bm_rel_off)
 		return true;
 
-	/* Also verify blocks in [bm_rel_off .. bm_rel_off + 4*128K) contain only 0xFF or ZWBM/G76M records */
-	for (uint32_t b = 0; b < ZWRT_ZWBM_BLKS; b++) {
-		uint32_t boff = t->bm_rel_off + b * SPINAND_BLK_SIZE;
+	/* Also verify blocks in [bm_rel_off .. bm_rel_off + bm_blks*erasesize) contain only 0xFF or ZWBM/G76M records */
+	uint32_t nblks = target_bm_blks(t);
+	for (uint32_t b = 0; b < nblks; b++) {
+		uint32_t boff = t->bm_rel_off + b * t->erasesize;
 		uint8_t pg[64];
 		if (block_is_bad(fd, t->is_regular_file, boff))
 			continue;
@@ -338,7 +370,10 @@ static bool check_live_kernel_overlap(int fd, const struct mtd_target *t, uint32
 
 static bool zwbm_read_fd(int fd, const struct mtd_target *t, struct zwbm_record *out)
 {
-	uint8_t buf[SPINAND_PAGE_SIZE];
+	uint8_t buf[SPINAND_MAX_PAGE_SIZE];
+	uint32_t ps = t->writesize ? t->writesize : SPINAND_DEF_PAGE_SIZE;
+	uint32_t ppb = target_pages_per_blk(t);
+	uint32_t nblks = target_bm_blks(t);
 	uint32_t best_seq = 0;
 	bool found = false;
 
@@ -346,16 +381,16 @@ static bool zwbm_read_fd(int fd, const struct mtd_target *t, struct zwbm_record 
 	memcpy(out->magic, "ZWBM", 4);
 	wr_le32(&out->version, 1U);
 
-	for (uint32_t b = 0; b < ZWRT_ZWBM_BLKS; b++) {
-		uint32_t boff = t->bm_rel_off + b * SPINAND_BLK_SIZE;
+	for (uint32_t b = 0; b < nblks; b++) {
+		uint32_t boff = t->bm_rel_off + b * t->erasesize;
 		if (block_is_bad(fd, t->is_regular_file, boff))
 			continue;
-		for (uint32_t p = 0; p < SPINAND_PAGES_PER_BLK; p++) {
+		for (uint32_t p = 0; p < ppb; p++) {
 			struct zwbm_record cand;
-			uint32_t poff = boff + p * SPINAND_PAGE_SIZE;
+			uint32_t poff = boff + p * ps;
 			uint32_t ver, seq, stored_crc, calc_crc;
 
-			if (pread(fd, buf, sizeof(buf), (off_t)poff) != (ssize_t)sizeof(buf))
+			if (pread(fd, buf, ps, (off_t)poff) != (ssize_t)ps)
 				continue;
 			if (buf[0] == 0xffU && buf[1] == 0xffU)
 				break;
@@ -383,9 +418,15 @@ static bool zwbm_read_fd(int fd, const struct mtd_target *t, struct zwbm_record 
 static int zwbm_write_fd(int fd, const struct mtd_target *t, const struct zwbm_record *in,
 			 struct zwbm_record *written_out)
 {
-	uint8_t page_buf[SPINAND_PAGE_SIZE], verify_buf[SPINAND_PAGE_SIZE];
+	uint8_t page_buf[SPINAND_MAX_PAGE_SIZE], verify_buf[SPINAND_MAX_PAGE_SIZE];
+	uint32_t ps = t->writesize ? t->writesize : SPINAND_DEF_PAGE_SIZE;
+	uint32_t ppb = target_pages_per_blk(t);
+	uint32_t nblks = target_bm_blks(t);
 	struct zwbm_record cur, rec = *in;
 	uint32_t kspan = 0, next_seq;
+
+	if (ps > sizeof(page_buf))
+		return -EINVAL;
 
 	if (check_live_kernel_overlap(fd, t, &kspan)) {
 		fprintf(stderr,
@@ -401,22 +442,22 @@ static int zwbm_write_fd(int fd, const struct mtd_target *t, const struct zwbm_r
 	wr_le32(&rec.seq, next_seq);
 	wr_le32(&rec.crc32, ieee_crc32(&rec, offsetof(struct zwbm_record, crc32)));
 
-	memset(page_buf, 0xff, sizeof(page_buf));
+	memset(page_buf, 0xff, ps);
 	memcpy(page_buf, &rec, sizeof(rec));
 
-	/* 1. Try appending to next free 2 KiB page in blocks 0..3 */
-	for (uint32_t b = 0; b < ZWRT_ZWBM_BLKS; b++) {
-		uint32_t boff = t->bm_rel_off + b * SPINAND_BLK_SIZE;
+	/* 1. Try appending to next free NAND page in bootmeta blocks */
+	for (uint32_t b = 0; b < nblks; b++) {
+		uint32_t boff = t->bm_rel_off + b * t->erasesize;
 		if (block_is_bad(fd, t->is_regular_file, boff))
 			continue;
-		for (uint32_t p = 0; p < SPINAND_PAGES_PER_BLK; p++) {
+		for (uint32_t p = 0; p < ppb; p++) {
 			uint8_t probe[16];
-			uint32_t poff = boff + p * SPINAND_PAGE_SIZE;
+			uint32_t poff = boff + p * ps;
 			if (pread(fd, probe, sizeof(probe), (off_t)poff) != (ssize_t)sizeof(probe))
 				break;
 			if (probe[0] == 0xffU && probe[1] == 0xffU && probe[2] == 0xffU && probe[3] == 0xffU) {
-				if (pwrite(fd, page_buf, sizeof(page_buf), (off_t)poff) == (ssize_t)sizeof(page_buf) &&
-				    pread(fd, verify_buf, sizeof(verify_buf), (off_t)poff) == (ssize_t)sizeof(verify_buf) &&
+				if (pwrite(fd, page_buf, ps, (off_t)poff) == (ssize_t)ps &&
+				    pread(fd, verify_buf, ps, (off_t)poff) == (ssize_t)ps &&
 				    !memcmp(page_buf, verify_buf, sizeof(rec))) {
 					fsync(fd);
 					if (written_out)
@@ -428,13 +469,13 @@ static int zwbm_write_fd(int fd, const struct mtd_target *t, const struct zwbm_r
 	}
 
 	/* 2. All pages full -> erase first good block and write page 0 */
-	for (uint32_t b = 0; b < ZWRT_ZWBM_BLKS; b++) {
-		uint32_t boff = t->bm_rel_off + b * SPINAND_BLK_SIZE;
+	for (uint32_t b = 0; b < nblks; b++) {
+		uint32_t boff = t->bm_rel_off + b * t->erasesize;
 		if (block_is_bad(fd, t->is_regular_file, boff))
 			continue;
-		if (erase_one_block(fd, t->is_regular_file, boff, SPINAND_BLK_SIZE) == 0 &&
-		    pwrite(fd, page_buf, sizeof(page_buf), (off_t)boff) == (ssize_t)sizeof(page_buf) &&
-		    pread(fd, verify_buf, sizeof(verify_buf), (off_t)boff) == (ssize_t)sizeof(verify_buf) &&
+		if (erase_one_block(fd, t->is_regular_file, boff, t->erasesize, ps) == 0 &&
+		    pwrite(fd, page_buf, ps, (off_t)boff) == (ssize_t)ps &&
+		    pread(fd, verify_buf, ps, (off_t)boff) == (ssize_t)ps &&
 		    !memcmp(page_buf, verify_buf, sizeof(rec))) {
 			fsync(fd);
 			if (written_out)
@@ -461,6 +502,7 @@ int main(int argc, char **argv)
 	struct zwbm_record rec, out_rec;
 	const char *file_override = NULL;
 	const char *proc_mtd_override = NULL;
+	uint32_t page_override = 0, erase_override = 0;
 	bool force_ded = false;
 	const char *cmd = "status";
 	int argi = 1, fd, rc;
@@ -473,6 +515,12 @@ int main(int argc, char **argv)
 			argi++;
 		} else if (!strcmp(argv[argi], "--proc-mtd") && argi + 1 < argc) {
 			proc_mtd_override = argv[++argi];
+			argi++;
+		} else if (!strcmp(argv[argi], "--page-size") && argi + 1 < argc) {
+			page_override = (uint32_t)strtoul(argv[++argi], NULL, 0);
+			argi++;
+		} else if (!strcmp(argv[argi], "--erase-size") && argi + 1 < argc) {
+			erase_override = (uint32_t)strtoul(argv[++argi], NULL, 0);
 			argi++;
 		} else if (!strcmp(argv[argi], "--dedicated-bootmeta")) {
 			force_ded = true;
@@ -490,7 +538,11 @@ int main(int argc, char **argv)
 
 	if (file_override) {
 		struct stat st;
-		if (stat(file_override, &st) < 0 || st.st_size < (off_t)(ZWRT_ZWBM_BLKS * SPINAND_BLK_SIZE)) {
+		uint32_t eb = erase_override ? erase_override : SPINAND_DEF_BLK_SIZE;
+		uint32_t ps = page_override ? page_override :
+			      ((eb >= 0x40000U) ? 4096U : SPINAND_DEF_PAGE_SIZE);
+		if (ps < 512U || ps > SPINAND_MAX_PAGE_SIZE || eb < ps || (eb % ps) != 0 ||
+		    stat(file_override, &st) < 0 || st.st_size < (off_t)eb) {
 			fprintf(stderr, "zwrt-bootctl: invalid backing file %s\n", file_override);
 			return 1;
 		}
@@ -498,13 +550,15 @@ int main(int argc, char **argv)
 		snprintf(tgt.dev_path, sizeof(tgt.dev_path), "%s", file_override);
 		snprintf(tgt.label, sizeof(tgt.label), "%s", force_ded ? "bootmeta" : "kernel");
 		tgt.part_size       = (uint32_t)st.st_size;
-		tgt.erasesize       = SPINAND_BLK_SIZE;
-		tgt.dedicated_bm    = force_ded || (tgt.part_size == ZWRT_BOOTMETA_SIZE);
+		tgt.erasesize       = eb;
+		tgt.writesize       = ps;
+		tgt.dedicated_bm    = force_ded || (tgt.part_size <= ZWRT_BOOTMETA_SIZE);
 		if (!tgt.dedicated_bm && (tgt.part_size < 0x00400000U || tgt.part_size > 0x01000000U)) {
 			fprintf(stderr, "zwrt-bootctl: shared kernel file size 0x%x outside 4..16 MiB ZWRT range (refusing OEM layout)\n", tgt.part_size);
 			return 1;
 		}
 		tgt.bm_rel_off      = tgt.dedicated_bm ? 0U : (tgt.part_size - ZWRT_BOOTMETA_SIZE);
+		tgt.bm_blks         = target_bm_blks(&tgt);
 		tgt.is_regular_file = true;
 	} else {
 		rc = discover_mtd_target(proc_mtd_override, &tgt);
@@ -527,6 +581,20 @@ int main(int argc, char **argv)
 			fprintf(stderr, "zwrt-bootctl: %s ('%s') is marked read-only in active DTB. Boot via updated ZWRT U-Boot (auto-unlocks bootmeta in FDT) or load kmod-mtd-rw.\n",
 				tgt.dev_path, tgt.label);
 		return 1;
+	}
+	if (!tgt.is_regular_file) {
+		struct mtd_info_user mi;
+		if (ioctl(fd, MEMGETINFO, &mi) == 0 &&
+		    mi.writesize >= 512U && mi.writesize <= SPINAND_MAX_PAGE_SIZE &&
+		    mi.erasesize >= mi.writesize && (mi.erasesize % mi.writesize) == 0) {
+			tgt.writesize = mi.writesize;
+			tgt.erasesize = mi.erasesize;
+			tgt.part_size = mi.size;
+			if (!tgt.dedicated_bm && tgt.part_size >= ZWRT_BOOTMETA_SIZE)
+				tgt.bm_rel_off = tgt.part_size - ZWRT_BOOTMETA_SIZE;
+			tgt.bm_blks = 0;
+			tgt.bm_blks = target_bm_blks(&tgt);
+		}
 	}
 
 	found   = zwbm_read_fd(fd, &tgt, &rec);
