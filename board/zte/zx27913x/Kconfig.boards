@@ -98,6 +98,9 @@ config ZWRT_BOARD_CMDC_HX5_FM1PRO
 config ZWRT_BOARD_ZTE_HX5_FM1PRO
 	bool "ZTE ZXHN HX5-FM1Pro (ZX279132, zx279132-zte-hx5-fm1pro.dts)"
 
+config ZWRT_BOARD_G301
+	bool "ZTE ZXHN G301 (ZX279132, zx279132-zte-g301.dts)"
+
 config ZWRT_BOARD_G100
 	bool "ZTE ZXHN G100 (ZX279132, zx279132-zte-g100.dts)"
 

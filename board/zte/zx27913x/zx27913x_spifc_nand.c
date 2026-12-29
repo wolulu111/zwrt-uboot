@@ -211,14 +211,45 @@ static inline bool zx_range_hits_ro_part(u32 flash_off, u32 len)
 }
 #endif
 
+static bool zx_buf_all_ff(const u8 *b, u32 len)
+{
+	u32 i;
+
+	for (i = 0; i < len; i++) {
+		if (b[i] != 0xffU)
+			return false;
+	}
+	return true;
+}
+
+static __maybe_unused bool zx_page_is_valid_uimg(const u8 *pg)
+{
+	u32 mg, hcrc, isz, ld, ep;
+	u8 hdr[64];
+
+	mg = be32_to_cpup((const __be32 *)(pg + 0));
+	if (mg != 0x27051956U)
+		return false;
+	hcrc = be32_to_cpup((const __be32 *)(pg + 4));
+	isz  = be32_to_cpup((const __be32 *)(pg + 12));
+	ld   = be32_to_cpup((const __be32 *)(pg + 16));
+	ep   = be32_to_cpup((const __be32 *)(pg + 20));
+	if (isz < 0x1000U || isz > (UBOOT_SLOT_SIZE - 64U) ||
+	    ld != ZWRT_UBOOT_TEXT_BASE || ep != ZWRT_UBOOT_TEXT_BASE)
+		return false;
+	memcpy(hdr, pg, sizeof(hdr));
+	memset(hdr + 4, 0, 4);
+	return crc32(0, hdr, sizeof(hdr)) == hcrc;
+}
+
 #if BOARD_MTD1_SIZE == 0x00200000U
-static bool g_2m_env_probed;
-static bool g_2m_layout_ok;
-static u32  g_2m_slot_a_off  = (BOARD_STOCK_ENV_SIZE == 0x00080000U) ? 0x000e0000U : 0x00100000U;
-static u32  g_2m_slot_b_off  = (BOARD_STOCK_ENV_SIZE == 0x00080000U) ? 0x00120000U : 0x00140000U;
-static u32  g_2m_cfg_off     = (BOARD_STOCK_ENV_SIZE == 0x00080000U) ? 0x00160000U : 0x001a0000U;
-static u32  g_2m_cfg_size    = (BOARD_STOCK_ENV_SIZE == 0x00080000U) ? 0x00020000U : 0x00060000U;
-static u32  g_2m_env_size    = BOARD_STOCK_ENV_SIZE;
+static struct zx_mtd1_layout g_2m = {
+	.slot_a   = (BOARD_STOCK_ENV_SIZE == 0x00080000U) ? 0x000e0000U : 0x00100000U,
+	.slot_b   = (BOARD_STOCK_ENV_SIZE == 0x00080000U) ? 0x00120000U : 0x00140000U,
+	.cfg_off  = (BOARD_STOCK_ENV_SIZE == 0x00080000U) ? 0x00160000U : 0x001a0000U,
+	.cfg_size = (BOARD_STOCK_ENV_SIZE == 0x00080000U) ? 0x00020000U : 0x00060000U,
+	.env_size = BOARD_STOCK_ENV_SIZE,
+};
 
 static void zx_ensure_2m_env_probed(void)
 {
@@ -226,15 +257,15 @@ static void zx_ensure_2m_env_probed(void)
 	u32 blk = 0x00180000U / SPINAND_BLK_SIZE;
 	u32 end_blk = 0x00200000U / SPINAND_BLK_SIZE;
 	u32 done = 0, scrc = 0, run_crc = 0;
-	u32 crc_64k = 0, crc_128k = 0, crc_256k = 0, crc_512k = 0;
-	bool has_eq = false, got_64k = false, got_128k = false, got_256k = false, got_512k = false;
+	u32 crcs[4] = { 0 };
+	u8 got = 0;
 
-	if (g_2m_env_probed)
+	if (g_2m.probed)
 		return;
 	if (!g_info.initialized && zx_spifc_init())
 		return;
-	g_2m_env_probed = true;
-	g_2m_layout_ok  = false;
+	g_2m.probed = true;
+	g_2m.verified = false;
 
 	for (; blk < end_blk && done < 0x00080000U; blk++) {
 		u32 p;
@@ -249,6 +280,7 @@ static void zx_ensure_2m_env_probed(void)
 				return;
 			if (done == 0U) {
 				u32 k;
+				bool has_eq = false;
 
 				scrc = le32_to_cpup((const __le32 *)pg);
 				for (k = 4U; k < 260U && k < SPINAND_PAGE_SIZE; k++) {
@@ -266,43 +298,76 @@ static void zx_ensure_2m_env_probed(void)
 				run_crc = crc32(run_crc, pg, SPINAND_PAGE_SIZE);
 			}
 			done += SPINAND_PAGE_SIZE;
-			if (done == 0x00010000U) { crc_64k  = run_crc; got_64k  = true; }
-			if (done == 0x00020000U) { crc_128k = run_crc; got_128k = true; }
-			if (done == 0x00040000U) { crc_256k = run_crc; got_256k = true; }
-			if (done == 0x00080000U) { crc_512k = run_crc; got_512k = true; }
+			if (done == 0x00010000U) { crcs[0] = run_crc; got |= 1U; }
+			if (done == 0x00020000U) { crcs[1] = run_crc; got |= 2U; }
+			if (done == 0x00040000U) { crcs[2] = run_crc; got |= 4U; }
+			if (done == 0x00080000U) { crcs[3] = run_crc; got |= 8U; }
 		}
 	}
 
-	if (got_512k && crc_512k == scrc) {
-		g_2m_slot_a_off = 0x000e0000U;
-		g_2m_slot_b_off = 0x00120000U;
-		g_2m_cfg_off    = 0x00160000U;
-		g_2m_cfg_size   = 0x00020000U;
-		g_2m_env_size   = 0x00080000U;
-		g_2m_layout_ok  = true;
-	} else if ((got_128k && crc_128k == scrc) || (got_64k && crc_64k == scrc)) {
-		g_2m_slot_a_off = 0x00100000U;
-		g_2m_slot_b_off = 0x00140000U;
-		g_2m_cfg_off    = 0x001a0000U;
-		g_2m_cfg_size   = 0x00060000U;
-		g_2m_env_size   = (got_128k && crc_128k == scrc) ? 0x00020000U : 0x00010000U;
-		g_2m_layout_ok  = true;
-	} else if (got_256k && crc_256k == scrc) {
-		g_2m_slot_a_off = 0x00100000U;
-		g_2m_slot_b_off = 0x00140000U;
-		g_2m_cfg_off    = 0x001c0000U;
-		g_2m_cfg_size   = 0x00040000U;
-		g_2m_env_size   = 0x00040000U;
-		g_2m_layout_ok  = true;
+	if ((got & 8U) && crcs[3] == scrc) {
+		g_2m.slot_a = 0x000e0000U; g_2m.slot_b = 0x00120000U;
+		g_2m.cfg_off = 0x00160000U; g_2m.cfg_size = 0x00020000U;
+		g_2m.env_size = 0x00080000U; g_2m.verified = true;
+	} else if (((got & 2U) && crcs[1] == scrc) || ((got & 1U) && crcs[0] == scrc)) {
+		g_2m.slot_a = 0x00100000U; g_2m.slot_b = 0x00140000U;
+		g_2m.cfg_off = 0x001a0000U; g_2m.cfg_size = 0x00060000U;
+		g_2m.env_size = ((got & 2U) && crcs[1] == scrc) ? 0x00020000U : 0x00010000U;
+		g_2m.verified = true;
+	} else if ((got & 4U) && crcs[2] == scrc) {
+		g_2m.slot_a = 0x00100000U; g_2m.slot_b = 0x00140000U;
+		g_2m.cfg_off = 0x001c0000U; g_2m.cfg_size = 0x00040000U;
+		g_2m.env_size = 0x00040000U; g_2m.verified = true;
+	}
+
+	/*
+	 * Tail-slot layout detection (HX5-9saLite stock Stage-2 ends at 0x126660 so the
+	 * classic 2m-512k Slot A/Slot B cannot be used): the only free 256 KiB window is
+	 * [0x140000, 0x180000), which aliases the 2m-512k config pool block [0x160000, 0x180000).
+	 * Keep classic 2m-512k whenever 0x0e0000 or 0x120000 already holds a valid ZWRT uImage.
+	 * Otherwise switch to single tail-slot (Slot A = Slot B = 0x140000, cfg pool disabled)
+	 * when either 0x140000 holds a verified ZWRT uImage (deployed) or 0x0e0000/0x100000/0x120000
+	 * all hold dense non-FF factory Stage-2 while 0x140000 is virgin 0xFF (TTL RAM-boot).
+	 */
+	if (g_2m.verified && g_2m.env_size == 0x00080000U && g_2m.cfg_off == 0x00160000U) {
+		u8 ok = 0, ff = 0, uimg = 0, dense = 0;
+		u32 i;
+
+		for (i = 0; i < 4U; i++) {
+			u8 ecc = 0;
+			u32 off = 0x000e0000U + i * 0x00020000U;
+
+			if (!zx_spifc_read_page_raw(off / SPINAND_PAGE_SIZE, pg, 0, sizeof(pg), &ecc) &&
+			    ecc != 2) {
+				u32 k, non_ff = 0;
+
+				ok |= BIT(i);
+				for (k = 0; k < sizeof(pg); k++)
+					non_ff += (pg[k] != 0xffU);
+				if (!non_ff)
+					ff |= BIT(i);
+				else if (zx_page_is_valid_uimg(pg))
+					uimg |= BIT(i);
+				if (non_ff >= (sizeof(pg) / 2U))
+					dense |= BIT(i);
+			}
+		}
+		if (!(uimg & 5U) && (ok & 8U) &&
+		    ((uimg & 8U) || ((dense & 7U) == 7U && (ff & 8U)))) {
+			g_2m.slot_a = 0x00140000U;
+			g_2m.slot_b = 0x00140000U;
+			g_2m.cfg_off = 0;
+			g_2m.cfg_size = 0;
+			g_2m.tail_slot = true;
+		}
 	}
 }
 
-u32 zx_mtd1_slot_a_off(void)     { zx_ensure_2m_env_probed(); return g_2m_slot_a_off; }
-u32 zx_mtd1_slot_b_off(void)     { zx_ensure_2m_env_probed(); return g_2m_slot_b_off; }
-u32 zx_mtd1_cfg_pool_off(void)   { zx_ensure_2m_env_probed(); return g_2m_cfg_off; }
-u32 zx_mtd1_cfg_pool_size(void)  { zx_ensure_2m_env_probed(); return g_2m_cfg_size; }
-u32 zx_mtd1_stock_env_size(void) { zx_ensure_2m_env_probed(); return g_2m_env_size; }
-bool zx_mtd1_layout_verified(void) { zx_ensure_2m_env_probed(); return g_2m_layout_ok; }
+noinline const struct zx_mtd1_layout *zx_mtd1_layout(void)
+{
+	zx_ensure_2m_env_probed();
+	return &g_2m;
+}
 #endif
 
 noinline bool zx_spifc_range_is_writable(u32 flash_off, u32 len)
@@ -348,9 +413,12 @@ bool zx_nand_page_is_fenced_writable(u32 addr)
 	bool in_cfg_pool = false;
 
 #if ZWRT_USE_MTD1_CFG_POOL
-	if (g_cfg_pool_unlock &&
-	    addr >= ZWRT_CFG_POOL_MIN_PAGE && addr < ZWRT_CFG_POOL_MAX_PAGE)
-		in_cfg_pool = true;
+	if (g_cfg_pool_unlock) {
+		u32 cmin = ZWRT_CFG_POOL_OFF / SPINAND_PAGE_SIZE;
+		u32 cmax = (ZWRT_CFG_POOL_OFF + ZWRT_CFG_POOL_SIZE) / SPINAND_PAGE_SIZE;
+		if (addr >= cmin && addr < cmax)
+			in_cfg_pool = true;
+	}
 #endif
 	if (g_slot_unlock_max_page > g_slot_unlock_min_page &&
 	    addr >= g_slot_unlock_min_page && addr < g_slot_unlock_max_page) {
@@ -1054,14 +1122,9 @@ noinline int zx_nand_read_skip_bad(u32 part_off, u32 part_span, u8 *dst, u32 len
 }
 
 /* --- Fenced 128 KiB Read-Modify-Erase-Write Byte/Sector Patcher (`[0x01700000..fence_end)`) --- */
-static noinline bool page_is_all_ff(const u8 *p)
+static inline bool page_is_all_ff(const u8 *p)
 {
-	u32 i;
-	for (i = 0; i < SPINAND_PAGE_SIZE; i++) {
-		if (p[i] != 0xffU)
-			return false;
-	}
-	return true;
+	return zx_buf_all_ff(p, SPINAND_PAGE_SIZE);
 }
 
 int zx_nand_patch_bytes(u32 flash_off, const u8 *data, u32 len, u32 *blks_touched_out)
@@ -1187,15 +1250,6 @@ static void zwpt_set_default_ram(void)
 }
 
 #if ZWRT_USE_MTD1_CFG_POOL
-static bool zx_buf_all_ff(const u8 *b, u32 len)
-{
-	u32 i;
-	for (i = 0; i < len; i++)
-		if (b[i] != 0xffU)
-			return false;
-	return true;
-}
-
 static u32 zx_cfg_pool_probe_blks(u32 out_blks[3])
 {
 	u32 i, n = 0;
@@ -1205,7 +1259,7 @@ static u32 zx_cfg_pool_probe_blks(u32 out_blks[3])
 	return 0;
 #endif
 #if BOARD_MTD1_SIZE == 0x00200000U
-	if (!zx_mtd1_layout_verified())
+	if (!zx_mtd1_layout_verified() || g_2m.tail_slot)
 		return 0;
 #endif
 	/*
@@ -1214,12 +1268,13 @@ static u32 zx_cfg_pool_probe_blks(u32 out_blks[3])
 	 * foreign-data protection on ALL 3 blocks: never adopt any block whose page 0
 	 * is unreadable or holds non-0xFF foreign bytes without a valid CRC32 G76P/ZWPT header.
 	 */
-	u32 pool_cnt = (ZWRT_CFG_BLK_MAX > ZWRT_CFG_BLK_MIN) ?
-		       (ZWRT_CFG_BLK_MAX - ZWRT_CFG_BLK_MIN) : 0U;
+	u32 blk_min = ZWRT_CFG_POOL_OFF / SPINAND_BLK_SIZE;
+	u32 blk_max = (ZWRT_CFG_POOL_OFF + ZWRT_CFG_POOL_SIZE) / SPINAND_BLK_SIZE;
+	u32 pool_cnt = (blk_max > blk_min) ? (blk_max - blk_min) : 0U;
 	if (pool_cnt > 3U)
 		pool_cnt = 3U;
 	for (i = 0; i < pool_cnt; i++) {
-		u32 blk = (ZWRT_CFG_BLK_MAX - 1U) - i;
+		u32 blk = (blk_max - 1U) - i;
 		u8 pg[sizeof(struct zwpt_table)];
 		u8 ecc = 0;
 
@@ -3118,8 +3173,11 @@ static bool zx_verify_live_mtd1_slots_safe(u8 *pg_buf)
 		return false;
 	}
 #endif
-	const u32 guard_offs[2] = { UBOOT_SLOT_A_OFF + UBOOT_SLOT_SIZE, UBOOT_SLOT_B_OFF + UBOOT_SLOT_SIZE };
-	const u32 slot_offs[2]  = { UBOOT_SLOT_A_OFF, UBOOT_SLOT_B_OFF };
+	const u32 slot_a = UBOOT_SLOT_A_OFF;
+	const u32 slot_b = UBOOT_SLOT_B_OFF;
+	const u32 cfg_off = ZWRT_CFG_POOL_OFF;
+	const u32 guard_offs[2] = { slot_a + UBOOT_SLOT_SIZE, slot_b + UBOOT_SLOT_SIZE };
+	const u32 slot_offs[2]  = { slot_a, slot_b };
 	u32 s2_off = 0, s2_len = 0, s2_end = 0, i, p;
 	u8 ecc = 0;
 
@@ -3144,7 +3202,7 @@ static bool zx_verify_live_mtd1_slots_safe(u8 *pg_buf)
 		static const u32 s2_cands[3] = { 0x20000U, 0x40000U, 0x80000U };
 		for (i = 0; i < 3; i++) {
 			u32 cand = s2_cands[i];
-			if (cand >= UBOOT_SLOT_A_OFF)
+			if (cand >= slot_a)
 				continue;
 			if (zx_spifc_block_is_bad(cand / SPINAND_BLK_SIZE))
 				continue;
@@ -3164,7 +3222,7 @@ static bool zx_verify_live_mtd1_slots_safe(u8 *pg_buf)
 	 */
 	if (!s2_off) {
 		u32 first_pg = SPINAND_BLK_SIZE / SPINAND_PAGE_SIZE;
-		u32 end_pg = UBOOT_SLOT_A_OFF / SPINAND_PAGE_SIZE;
+		u32 end_pg = slot_a / SPINAND_PAGE_SIZE;
 		u32 last_used = SPINAND_BLK_SIZE;
 
 		for (p = end_pg; p > first_pg; p--) {
@@ -3193,9 +3251,9 @@ static bool zx_verify_live_mtd1_slots_safe(u8 *pg_buf)
 		}
 	}
 #endif
-	if (!s2_off || !s2_len || s2_len > UBOOT_SLOT_A_OFF || s2_end > UBOOT_SLOT_A_OFF) {
+	if (!s2_off || !s2_len || s2_len > slot_a || s2_end > slot_a) {
 		printf("zwrt_slot: S2 bounds bad (off=0x%x len=0x%x slotA=0x%x)\n",
-		       s2_off, s2_len, UBOOT_SLOT_A_OFF);
+		       s2_off, s2_len, slot_a);
 		return false;
 	}
 
@@ -3204,7 +3262,7 @@ static bool zx_verify_live_mtd1_slots_safe(u8 *pg_buf)
 		u32 g_blk = g_off / SPINAND_BLK_SIZE;
 
 		/* 2 MiB contiguous layouts (2m-512k / 2m-128k) have no spare guard gap */
-		if (g_off == UBOOT_SLOT_B_OFF || g_off == ZWRT_CFG_POOL_OFF ||
+		if (g_off == slot_b || g_off == cfg_off ||
 		    g_off == UBOOT_STOCK_ENV_OFF)
 			continue;
 		if (zx_spifc_block_is_bad(g_blk)) {
@@ -3223,6 +3281,8 @@ static bool zx_verify_live_mtd1_slots_safe(u8 *pg_buf)
 	for (i = 0; i < 2; i++) {
 		u32 s_pg = slot_offs[i] / SPINAND_PAGE_SIZE;
 		u32 s_blk = slot_offs[i] / SPINAND_BLK_SIZE, b;
+		if (i == 1 && slot_offs[1] == slot_offs[0])
+			continue;
 		for (b = 0; b < UBOOT_SLOT_BLKS; b++) {
 			if (zx_spifc_block_is_bad(s_blk + b)) {
 				printf("zwrt_slot: slot %u has bad blk\n", i);
@@ -3234,14 +3294,8 @@ static bool zx_verify_live_mtd1_slots_safe(u8 *pg_buf)
 			return false;
 		}
 		if (!page_is_all_ff(pg_buf)) {
-			u32 mg  = be32_to_cpup((const __be32 *)(pg_buf + 0));
-			u32 dsz = be32_to_cpup((const __be32 *)(pg_buf + 12));
-			u32 ld  = be32_to_cpup((const __be32 *)(pg_buf + 16));
-			u32 ep  = be32_to_cpup((const __be32 *)(pg_buf + 20));
-			if (mg != 0x27051956U || ld != ZWRT_UBOOT_TEXT_BASE ||
-			    ep != ZWRT_UBOOT_TEXT_BASE || 64U + dsz > UBOOT_SLOT_SIZE) {
-				printf("zwrt_slot: slot %u bad uimg hdr (mg=0x%x dsz=%u ld=0x%x)\n",
-				       i, mg, dsz, ld);
+			if (!zx_page_is_valid_uimg(pg_buf)) {
+				printf("zwrt_slot: slot %u bad uimg hdr\n", i);
 				return false;
 			}
 		} else {
@@ -3281,11 +3335,11 @@ int zwrt_update_uboot_slots(const u8 *uimg, u32 len, u8 slot_mask)
 	load  = be32_to_cpup((const __be32 *)(uimg + 16));
 	ep    = be32_to_cpup((const __be32 *)(uimg + 20));
 	dcrc  = be32_to_cpup((const __be32 *)(uimg + 24));
-	pay_len = 64U + dsize;
 
 	if (magic != 0x27051956U || load != ZWRT_UBOOT_TEXT_BASE || ep != ZWRT_UBOOT_TEXT_BASE ||
-	    pay_len > len)
+	    dsize > (len - 64U))
 		return -EINVAL;
+	pay_len = 64U + dsize;
 
 	memcpy(hdr_copy, uimg, 64);
 	memset(hdr_copy + 4, 0, 4);
@@ -3301,6 +3355,9 @@ int zwrt_update_uboot_slots(const u8 *uimg, u32 len, u8 slot_mask)
 		u32 b, p_idx;
 
 		if (!(slot_mask & slot_bits[s]))
+			continue;
+		/* Single-slot tail layout aliases Slot A and Slot B: skip only if s==0 already wrote it */
+		if (s == 1 && (slot_mask & slot_bits[0]) && slot_offs[1] == slot_offs[0])
 			continue;
 
 		g_slot_unlock_min_page = base_off / SPINAND_PAGE_SIZE;
@@ -3370,7 +3427,7 @@ int zwrt_save_lan_ip(u8 third_octet)
 		}
 	}
 	dsize = be32_to_cpu(hdr32[3]);
-	if (dsize < 1024 || 64 + dsize > UBOOT_SLOT_SIZE) {
+	if (dsize < 1024U || dsize > (UBOOT_SLOT_SIZE - 64U)) {
 		printf("zwrtip: bad dsize=%u (slot=%u)\n", dsize, UBOOT_SLOT_SIZE);
 		return -EINVAL;
 	}

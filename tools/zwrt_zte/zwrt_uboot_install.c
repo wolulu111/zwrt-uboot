@@ -137,6 +137,25 @@ static const struct layout_profile PROF_2M_512K = {
 	.cfg_pool_size = 0x020000U,
 };
 
+/*
+ * 2 MiB + 512 KiB Env boards whose factory Stage-2 extends past the classic
+ * 2m-512k slots, e.g. CMDC HX5-9saLite (Stage-2 ends at 0x126660, while
+ * 2m-512k Slot A starts at 0x0e0000 and Slot B at 0x120000). The only free
+ * window is the 256 KiB tail slot [0x140000, 0x180000), so both slots alias
+ * there and there is no G76P/ZWPT cfg pool (block 11 overlaps the tail image).
+ */
+static const struct layout_profile PROF_2M_TAIL = {
+	.name = "2m-tail",
+	.part_size = 0x200000U,
+	.slot_a = 0x140000U,
+	.guard1 = 0x140000U,
+	.slot_b = 0x140000U,
+	.guard2 = 0x180000U,
+	.env_scan_min = 0x180000U,
+	.cfg_pool_off = 0U,
+	.cfg_pool_size = 0U,
+};
+
 struct env_kv {
 	char *key;
 	char *val;
@@ -417,6 +436,72 @@ static bool is_all_ff(const uint8_t *buf, size_t len)
 		if (buf[i] != 0xffU)
 			return false;
 	}
+	return true;
+}
+
+static bool is_valid_slot_uimg(const uint8_t *sc)
+{
+	uint32_t mg = rd_be32(sc + 0);
+	uint32_t dsz = rd_be32(sc + 12);
+	uint32_t ld = rd_be32(sc + 16);
+	uint32_t ep = rd_be32(sc + 20);
+
+	return mg == UIMG_MAGIC && ld == UIMG_LOAD_ADDR &&
+	       ep == UIMG_LOAD_ADDR &&
+	       dsz > 0U && dsz <= (SLOT_SIZE - UIMG_HDR_LEN);
+}
+
+/*
+ * True when a 2 MiB + 512 KiB Env boot partition cannot use 2m-512k because
+ * its factory Stage-2 body extends past the classic Slot A/B region
+ * (0x0e0000..0x120000), as on HX5-9saLite where Stage-2 ends at 0x126660.
+ * Requirements: no classic slot A/B uImage is present, the extended Stage-2
+ * body is dense non-FF data staying below 0x140000, and the 256 KiB tail
+ * window [0x140000, 0x180000) is either blank or already holds a valid
+ * standalone ZWRT uImage. Short foreign blobs or 2m-512k slots with small
+ * payloads therefore stay on the classic profile and fail closed as before.
+ */
+static bool is_tail_slot_layout(const uint8_t *img, uint32_t img_size,
+				const struct boot_audit *a)
+{
+	const struct layout_profile *p = &PROF_2M_512K;
+	uint32_t end;
+
+	if (a->prof != p || a->env_off != 0x180000U || a->env_size != 0x80000U)
+		return false;
+	if (PROF_2M_TAIL.slot_a + SLOT_SIZE > img_size)
+		return false;
+	if (a->s2_end > PROF_2M_TAIL.slot_a)
+		return false;
+	/* Classic 2m-512k slots already populated: keep that layout even when the
+	 * payload is small enough to leave [0x140000..0x180000) all-FF. */
+	if (is_valid_slot_uimg(img + p->slot_a) || is_valid_slot_uimg(img + p->slot_b))
+		return false;
+	end = a->s2_off;
+	for (uint32_t pos = PROF_2M_TAIL.slot_a; pos > a->s2_off; pos--) {
+		if (img[pos - 1U] != 0xffU) {
+			end = pos;
+			break;
+		}
+	}
+	/* Extended factory Stage-2 must span past the whole classic Slot A
+	 * (0x0e0000..0x120000) and be dense body data, not a short foreign blob. */
+	if (end <= p->slot_b || end > PROF_2M_TAIL.slot_a)
+		return false;
+	{
+		uint32_t ext_len = end - p->slot_a;
+		uint32_t used = 0;
+
+		for (uint32_t i = p->slot_a; i < end; i++) {
+			if (img[i] != 0xffU)
+				used++;
+		}
+		if ((uint64_t)used * 100U < (uint64_t)ext_len * 80U)
+			return false;
+	}
+	if (!is_all_ff(img + PROF_2M_TAIL.slot_a, SLOT_SIZE) &&
+	    !is_valid_slot_uimg(img + PROF_2M_TAIL.slot_a))
+		return false;
 	return true;
 }
 
@@ -1165,6 +1250,9 @@ static int audit_boot_image(const uint8_t *img, uint32_t img_size,
 		return -EINVAL;
 	}
 
+	if (is_tail_slot_layout(img, img_size, a))
+		a->prof = &PROF_2M_TAIL;
+
 	uint32_t slot_a = a->prof->slot_a;
 	uint32_t slot_b = a->prof->slot_b;
 	uint32_t guard1 = a->prof->guard1;
@@ -1219,7 +1307,8 @@ static int audit_boot_image(const uint8_t *img, uint32_t img_size,
 		a->use_bootm_go = !a->has_go_cmd;
 
 	/* 5. Detect existing G76P/ZWPT cfg pool */
-	if (a->prof->cfg_pool_off + 4 <= img_size) {
+	if (a->prof->cfg_pool_size > 0U &&
+	    a->prof->cfg_pool_off + 4 <= img_size) {
 		const uint8_t *cp = img + a->prof->cfg_pool_off;
 		if (memcmp(cp, "G76P", 4) == 0 || memcmp(cp, "ZWPT", 4) == 0) {
 			a->has_cfg_pool = true;
@@ -1252,15 +1341,10 @@ static int audit_boot_image(const uint8_t *img, uint32_t img_size,
 			const uint8_t *sc = img + slots[i];
 			if (is_all_ff(sc, SLOT_SIZE))
 				continue;
-			uint32_t mg = rd_be32(sc + 0);
-			uint32_t dsz = rd_be32(sc + 12);
-			uint32_t ld = rd_be32(sc + 16);
-			uint32_t ep = rd_be32(sc + 20);
-			if (mg != UIMG_MAGIC || ld != UIMG_LOAD_ADDR ||
-			    ep != UIMG_LOAD_ADDR || UIMG_HDR_LEN + dsz > SLOT_SIZE) {
+			if (!is_valid_slot_uimg(sc)) {
 				fprintf(stderr, "FAIL-CLOSED: Unknown non-0xFF data @ 0x%06x "
 						"(magic=0x%08x) — refusing to overwrite!\n",
-					slots[i], mg);
+					slots[i], rd_be32(sc + 0));
 				free_audit_env(a);
 				return -EINVAL;
 			}
@@ -1371,6 +1455,11 @@ static int build_chainload_env(const struct boot_audit *a, const struct cli_opts
 			  (mtdids && strstr(mtdids, "spi-nand") != NULL) ||
 			  (verinfo && strstr(verinfo, "V3.") != NULL);
 
+	/* Tail-slot 2m boards (HX5-9saLite) chainload through `nand read`; the
+	 * stock U-Boot env advertises nand0=spi-nand0 which must not flip this. */
+	if (a->prof == &PROF_2M_TAIL)
+		prefer_mtd = false;
+
 	char mtd_part[32];
 	detect_boot_mtd_part_name(a, mtd_part);
 
@@ -1450,9 +1539,13 @@ static int build_chainload_env(const struct boot_audit *a, const struct cli_opts
 		snprintf(bootcmd_buf, sizeof(bootcmd_buf), "run ub_boot;run nandboot;zxboot");
 	}
 
-	const char *ub_boot_val = prefer_mtd
-		? "run ub_am; run ub_bm; run ub_a; run ub_b"
-		: "run ub_a; run ub_b; run ub_am; run ub_bm";
+	const char *ub_boot_val;
+	if (a->prof->slot_a == a->prof->slot_b)
+		ub_boot_val = prefer_mtd ? "run ub_am" : "run ub_a";
+	else
+		ub_boot_val = prefer_mtd
+			? "run ub_am; run ub_bm; run ub_a; run ub_b"
+			: "run ub_a; run ub_b; run ub_am; run ub_bm";
 
 	const char *pairs[][2] = {
 		{ "ub_ra", ub_ra },
@@ -1546,12 +1639,15 @@ static int check_runtime_board_compat(const struct cli_opts *opt)
 	buf[n] = '\0';
 	/* Compatible is NUL-separated string list */
 	bool matched = false;
+	const char *oem_generic = NULL;
 	for (ssize_t i = 0; i < n;) {
 		const char *s = buf + i;
 		if (strcmp(s, ZWRT_INST_COMPAT) == 0) {
 			matched = true;
 			break;
 		}
+		if (strcmp(s, "zte,132s") == 0 || strcmp(s, "zte,133s") == 0)
+			oem_generic = s;
 		i += (ssize_t)strlen(s) + 1;
 	}
 	if (!matched) {
@@ -1559,6 +1655,21 @@ static int check_runtime_board_compat(const struct cli_opts *opt)
 			"%s: Running board DT compatible '%s' != installer target '%s'!\n",
 			opt->force_board ? "WARNING" : "FAIL-CLOSED",
 			buf, ZWRT_INST_COMPAT);
+		if (oem_generic) {
+			bool soc_match =
+				(strcmp(oem_generic, "zte,132s") == 0 && strcmp(ZWRT_INST_SOC, "zx279132") == 0) ||
+				(strcmp(oem_generic, "zte,133s") == 0 && strcmp(ZWRT_INST_SOC, "zx279133") == 0);
+			if (!soc_match) {
+				fprintf(stderr,
+					"WARNING: Generic OEM SoC '%s' does NOT match installer target SoC '%s'!\n",
+					oem_generic, ZWRT_INST_SOC);
+			} else if (!opt->force_board) {
+				fprintf(stderr,
+					"Note: OEM stock Linux reports generic SoC compatible '%s'; "
+					"verify your exact board model before passing --force-board.\n",
+					oem_generic);
+			}
+		}
 		if (!opt->force_board) {
 			fprintf(stderr,
 				"Refusing to continue (pass --force-board to override).\n");
@@ -2045,11 +2156,19 @@ int main(int argc, char **argv)
 	       audit.env_crc, audit.env_count,
 	       audit.use_bootm_go ? "bootm go wps" : "go 81000000 wps",
 	       audit.has_existing_slots ? "existing-zwrt" : "virgin-0xff",
-	       audit.has_cfg_pool ? audit.cfg_pool_magic : "empty-0xff");
+	       audit.has_cfg_pool ? audit.cfg_pool_magic
+				  : (audit.prof->cfg_pool_size == 0U ? "disabled" : "empty-0xff"));
 	printf("Payload    : '%s' (%u B, headroom=%u B, ip=%u.%u.%u.%u, hcrc=0x%08x dcrc=0x%08x)\n",
 	       umeta.name, umeta.uimg_len, SLOT_SIZE - umeta.uimg_len,
 	       umeta.ip[0], umeta.ip[1], umeta.ip[2], umeta.ip[3],
 	       umeta.hcrc, umeta.dcrc);
+	bool is_probe = (strstr(ZWRT_INST_BOARD, "_probe") != NULL ||
+			 strstr(ZWRT_INST_BOARD, "-probe") != NULL ||
+			 strstr(umeta.name, "PROBE-RO") != NULL);
+	if (is_probe && opt.action != ACT_UNINSTALL && opt.action != ACT_ROLLBACK) {
+		printf("NOTICE     : PROBE-RO read-only diagnostic image (Flash writes locked in WebUI,\n"
+		       "             always boots into Failsafe). For normal use, flash the non-'_probe' installer.\n");
+	}
 	printf("Cur SHA256 : %s\n", cur_sha);
 
 	if (audit.has_bootzpon) {
@@ -2087,6 +2206,10 @@ int main(int argc, char **argv)
 		printf("\n[CHECK PASS] Audit succeeded cleanly (read-only mode, 0 bytes written).\n");
 		if (!target.writable)
 			print_ro_guidance(&target, argv[0]);
+		else if (is_probe)
+			printf("WARNING: This is a PROBE-RO diagnostic installer (locks WebUI Flash writes and always enters Failsafe).\n"
+			       "Only run `%s --flash` if you intentionally want PROBE-RO; for daily use, use the non-'_probe' installer.\n",
+			       argv[0]);
 		else if (audit.has_bootzpon && audit.bz.supported &&
 			 (audit.bz.s1_verified || audit.bz.s2_enc_prefix_ok))
 			printf("Ready to install (auto 22B bootzpon hook + env o/ub_a/ub_b/bootdelay=3): "
@@ -2291,12 +2414,23 @@ int main(int argc, char **argv)
 		}
 	}
 
-	printf("\n[2/4] Programming in power-fail-safe order (%s)...\n",
-	       (opt.action == ACT_UNINSTALL || opt.action == ACT_ROLLBACK)
-		       ? (use_bz_hook ? "S2 Ptr -> S2 Str -> Env -> Slot B -> Slot A"
-				      : "Env -> Slot B -> Slot A")
-		       : (use_bz_hook ? "Slot B -> Slot A -> Env -> S2 Str -> S2 Ptr"
-				      : "Slot B -> Slot A -> Env"));
+	bool slot_alias = (audit.prof->slot_a == audit.prof->slot_b);
+	const char *prog_order;
+
+	if (opt.action == ACT_UNINSTALL || opt.action == ACT_ROLLBACK) {
+		if (use_bz_hook)
+			prog_order = slot_alias ? "S2 Ptr -> S2 Str -> Env -> Slot Tail"
+						: "S2 Ptr -> S2 Str -> Env -> Slot B -> Slot A";
+		else
+			prog_order = slot_alias ? "Env -> Slot Tail" : "Env -> Slot B -> Slot A";
+	} else {
+		if (use_bz_hook)
+			prog_order = slot_alias ? "Slot Tail -> Env -> S2 Str -> S2 Ptr"
+						: "Slot B -> Slot A -> Env -> S2 Str -> S2 Ptr";
+		else
+			prog_order = slot_alias ? "Slot Tail -> Env" : "Slot B -> Slot A -> Env";
+	}
+	printf("\n[2/4] Programming in power-fail-safe order (%s)...\n", prog_order);
 	set_flash_signal_shield(true);
 	int pr = 0;
 	if (opt.action == ACT_UNINSTALL || opt.action == ACT_ROLLBACK) {
@@ -2311,19 +2445,27 @@ int main(int argc, char **argv)
 		if (pr == 0)
 			pr = program_region_checked(wfd, &target, &fence, cur_img, want_img,
 						    audit.env_off, env_prog_len, "Env");
-		if (pr == 0)
+		if (pr == 0 && slot_alias)
+			pr = program_region_checked(wfd, &target, &fence, cur_img, want_img,
+						    audit.prof->slot_a, SLOT_SIZE, "Slot Tail");
+		if (pr == 0 && !slot_alias)
 			pr = program_region_checked(wfd, &target, &fence, cur_img, want_img,
 						    audit.prof->slot_b, SLOT_SIZE, "Slot B");
-		if (pr == 0)
+		if (pr == 0 && !slot_alias)
 			pr = program_region_checked(wfd, &target, &fence, cur_img, want_img,
 						    audit.prof->slot_a, SLOT_SIZE, "Slot A");
 	} else {
 		/* For install/upgrade: Slot B -> Slot A -> Env [-> S2 Str -> S2 Ptr]
 		 * so power loss before S2 hook leaves stock boot untouched, and once
-		 * S2-Str flips, `run o;bootzpon` immediately boots Slot A/B. */
-		pr = program_region_checked(wfd, &target, &fence, cur_img, want_img,
-					    audit.prof->slot_b, SLOT_SIZE, "Slot B");
-		if (pr == 0)
+		 * S2-Str flips, `run o;bootzpon` immediately boots Slot A/B.
+		 * Tail-slot profiles alias A and B to one erase-aligned region. */
+		if (slot_alias)
+			pr = program_region_checked(wfd, &target, &fence, cur_img, want_img,
+						    audit.prof->slot_a, SLOT_SIZE, "Slot Tail");
+		else
+			pr = program_region_checked(wfd, &target, &fence, cur_img, want_img,
+						    audit.prof->slot_b, SLOT_SIZE, "Slot B");
+		if (pr == 0 && !slot_alias)
 			pr = program_region_checked(wfd, &target, &fence, cur_img, want_img,
 						    audit.prof->slot_a, SLOT_SIZE, "Slot A");
 		if (pr == 0)

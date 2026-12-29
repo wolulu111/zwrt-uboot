@@ -1255,6 +1255,50 @@ static noinline void fdt_set_kv(void *fdt, int ch, const char *k, const char *v)
 	(void)fdt_setprop(fdt, ch, k, v, (int)strlen(v) + 1);
 }
 
+#if !BOARD_IS_ZX279132
+/*
+ * True when [base, base+size) already overlaps any active child of /reserved-memory
+ * in the target firmware DTB. Prevents Linux "OF: reserved mem: OVERLAP DETECTED!"
+ * if a custom/foreign DTB already reserves the warm-cookie page.
+ */
+static bool fdt_reserved_overlaps(void *fdt, int rm, u64 base, u64 size)
+{
+	const fdt32_t *p;
+	int c;
+
+	if (!size || size > ~0ULL - base)
+		return true;
+	p = fdt_getprop(fdt, rm, "#address-cells", NULL);
+	if (p && fdt32_to_cpu(*p) != 2U)
+		return true;
+	p = fdt_getprop(fdt, rm, "#size-cells", NULL);
+	if (p && fdt32_to_cpu(*p) != 2U)
+		return true;
+
+	for (c = fdt_first_subnode(fdt, rm); c >= 0; c = fdt_next_subnode(fdt, c)) {
+		const char *st = fdt_getprop(fdt, c, "status", NULL);
+		const fdt32_t *reg;
+		int rl, off;
+
+		if (st && !strcmp(st, "disabled"))
+			continue;
+		reg = fdt_getprop(fdt, c, "reg", &rl);
+		if (!reg || rl < 16)
+			continue;
+		for (off = 0; off + 4 <= rl / 4; off += 4) {
+			u64 rbase = ((u64)fdt32_to_cpu(reg[off + 0]) << 32) | fdt32_to_cpu(reg[off + 1]);
+			u64 rsize = ((u64)fdt32_to_cpu(reg[off + 2]) << 32) | fdt32_to_cpu(reg[off + 3]);
+
+			if (!rsize || rsize > ~0ULL - rbase)
+				continue;
+			if (base < rbase + rsize && rbase < base + size)
+				return true;
+		}
+	}
+	return false;
+}
+#endif
+
 static noinline int handoff_to_linux_kernel(ulong k_load, ulong k_entry, ulong kern_len,
 				   u32 dtb_len, bool use_tramp)
 {
@@ -1735,13 +1779,15 @@ noinline int zwrt_boot_ram_image(const u8 *buf, u32 len, bool sync_dtb_parts)
 				}
 				if (rm >= 0) {
 					u64 pg_base = (u64)(ZWRT_WARM_COOKIE_ADDR & ~0xfffUL);
-					int wn = fdt_subnode_offset(fdt_dst, rm, "zwrt-warm-cookie@8f9ff000");
-					if (wn < 0)
-						wn = fdt_add_subnode(fdt_dst, rm, "zwrt-warm-cookie@8f9ff000");
-					if (wn >= 0) {
-						__be64 r64[2] = { cpu_to_be64(pg_base), cpu_to_be64(0x1000ULL) };
-						fdt_setprop(fdt_dst, wn, "reg", r64, sizeof(r64));
-						fdt_setprop(fdt_dst, wn, "no-map", NULL, 0);
+					if (!fdt_reserved_overlaps(fdt_dst, rm, pg_base, 0x1000ULL)) {
+						int wn = fdt_subnode_offset(fdt_dst, rm, ZWRT_WARM_COOKIE_NODE);
+						if (wn < 0)
+							wn = fdt_add_subnode(fdt_dst, rm, ZWRT_WARM_COOKIE_NODE);
+						if (wn >= 0) {
+							__be64 r64[2] = { cpu_to_be64(pg_base), cpu_to_be64(0x1000ULL) };
+							fdt_setprop(fdt_dst, wn, "reg", r64, sizeof(r64));
+							fdt_setprop(fdt_dst, wn, "no-map", NULL, 0);
+						}
 					}
 				}
 			}
@@ -1750,8 +1796,10 @@ noinline int zwrt_boot_ram_image(const u8 *buf, u32 len, bool sync_dtb_parts)
 			cfg_reg[0] = cpu_to_be32(ZWRT_BOOTMETA_OFF);
 			cfg_reg[1] = cpu_to_be32(ZWRT_BOOTMETA_SIZE);
 #endif
-			fdt_setprop(fdt_dst, ch, "zwrt,cfg-region", cfg_reg, sizeof(cfg_reg));
-			fdt_setprop(fdt_dst, ch, "syzygy,cfg-region", cfg_reg, sizeof(cfg_reg));
+			if (cfg_reg[1] != 0) {
+				fdt_setprop(fdt_dst, ch, "zwrt,cfg-region", cfg_reg, sizeof(cfg_reg));
+				fdt_setprop(fdt_dst, ch, "syzygy,cfg-region", cfg_reg, sizeof(cfg_reg));
+			}
 		}
 	}
 	fdt_enable_stock_spifc((void *)ZWRT_DTB_STAGE_ADDR);

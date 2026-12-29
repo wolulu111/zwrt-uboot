@@ -1,0 +1,6 @@
+{
+  "nand_page_size": 2048,
+  "covers_variants": [
+    "ZTE ZXHN G301 (vid=163, ZX279132, 1 GiB DDR, 256 MiB 2K-page SPI-NAND, OEM G301V9.020200309 / U-Boot 2016.01-rc3)"
+  ]
+}

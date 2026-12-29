@@ -970,47 +970,83 @@ static noinline int exec_cli_captured(const char *cmd, char *out_buf, size_t out
 	return rc;
 }
 
-/* --- Stock ZTE mtd1/boot Environment Inspector & CRC32 Signer (3M / 2M / 2M-512K) --- */
-static const char g_ub_chain_nul[] =
-#if BOARD_MTD1_SIZE == 0x00200000U && BOARD_STOCK_ENV_SIZE == 0x00080000U
-	"ub_ra=nand read 89200000 e0000 40000\0"
-	"ub_rb=nand read 89200000 120000 40000\0"
-#elif BOARD_MTD1_SIZE == 0x00200000U
-	"ub_ra=nand read 89200000 100000 40000\0"
-	"ub_rb=nand read 89200000 140000 40000\0"
-#elif BOARD_NAND_PAGE_SIZE == 4096U
-	"ub_ra=nand read 89200000 1c0000 40000\0"
-	"ub_rb=nand read 89200000 200000 40000\0"
-#else
-	"ub_ra=nand read 89200000 1c0000 40000\0"
-	"ub_rb=nand read 89200000 220000 40000\0"
-#endif
-	"ub_v=bootm start 89200000\0"
-	"ub_l=bootm loados\0"
-#if BOARD_MTD1_SIZE == 0x00200000U && BOARD_STOCK_ENV_SIZE == 0x00080000U
-	"ub_go=dcache flush; icache flush; bootm go wps\0"
-#else
-	"ub_go=dcache flush; icache flush; go 81000000 wps\0"
-#endif
-	"ub_a=run ub_ra ub_v ub_l ub_go\0"
-	"ub_b=run ub_rb ub_v ub_l ub_go\0"
-	"ub_boot=run ub_a; run ub_b\0"
-	"bootcmd=run ub_boot;run nandboot;zxboot\0";
+/* --- Stock ZTE mtd1/boot Environment Inspector & CRC32 Signer (3M / 2M / 2M-512K / 2M-TAIL) --- */
+#define UB_CHAIN_BUF_SZ 384
 
-static noinline bool check_ub_chain_in_text(const char *txt)
+static bool build_ub_chain_nul(char *buf)
 {
-	const char *kv;
+	u32 sa = UBOOT_SLOT_A_OFF, sb = UBOOT_SLOT_B_OFF;
+	bool tail = zx_mtd1_tail_slot_active() || (sa == sb);
+	bool no_go = tail || (BOARD_MTD1_SIZE == 0x00200000U && UBOOT_STOCK_ENV_SIZE == 0x00080000U);
+	int n, i;
 
-	for (kv = g_ub_chain_nul; *kv; kv += strlen(kv) + 1) {
-		const char *hit = strstr(txt, kv);
-		size_t l = strlen(kv);
-		if (!hit && !strncmp(kv, "ub_go=", 6)) {
-			const char *alt = "ub_go=dcache flush; icache flush; bootm go wps";
-			hit = strstr(txt, alt);
-			l = strlen(alt);
+	n = snprintf(buf, UB_CHAIN_BUF_SZ - 1U,
+		     "ub_ra=nand read 89200000 %x 40000\n"
+		     "ub_rb=nand read 89200000 %x 40000\n"
+		     "ub_v=bootm start 89200000\n"
+		     "ub_l=bootm loados\n"
+		     "ub_go=dcache flush; icache flush; bootm go wps%s\n"
+		     "ub_a=run ub_ra ub_v ub_l ub_go\n"
+		     "ub_b=run ub_rb ub_v ub_l ub_go\n"
+		     "ub_boot=run ub_a%s\n"
+		     "bootcmd=run ub_boot;run nandboot;zxboot\n",
+		     sa, sb,
+		     no_go ? "" : "; go 81000000 wps",
+		     tail ? "" : "; run ub_b");
+	if (n < 0 || n >= UB_CHAIN_BUF_SZ - 1)
+		n = 0;
+	for (i = 0; i < n; i++)
+		if (buf[i] == '\n')
+			buf[i] = '\0';
+	buf[n] = '\0';
+	return tail;
+}
+
+static noinline bool check_ub_chain_in_text(char *txt)
+{
+	char cbuf[UB_CHAIN_BUF_SZ];
+	bool tail = build_ub_chain_nul(cbuf);
+	const char *kv;
+	u32 idx = 0;
+
+	for (kv = cbuf; *kv; kv += strlen(kv) + 1U, idx++) {
+		const char *keq = strchr(kv, '=');
+		size_t kl = (size_t)(keq - kv);
+		char *p = txt, *val = NULL, *veol = NULL;
+		bool ok = false;
+
+		if (tail && (idx == 1 || idx == 6))
+			continue;
+		while (*p) {
+			char *eol = strchr(p, '\n');
+
+			if (!strncmp(p, kv, kl) && p[kl] == '=') {
+				val = p + kl + 1U;
+				veol = eol;
+			}
+			if (!eol)
+				break;
+			p = eol + 1;
 		}
-		if (!hit || (hit != txt && hit[-1] != '\n') ||
-		    (hit[l] != '\n' && hit[l] != '\0'))
+		if (!val)
+			return false;
+		if (veol)
+			*veol = '\0';
+		if (idx == 4)
+			ok = strstr(val, "bootm go wps") || strstr(val, "go 81000000 wps");
+		else if (idx == 5 || idx == 6)
+			ok = strstr(val, idx == 5 ? "run ub_ra " : "run ub_rb ") &&
+			     strstr(val, "ub_v") && strstr(val, "ub_l") && strstr(val, "ub_go");
+		else if (idx == 7)
+			ok = strstr(val, "run ub_a") || strstr(val, "run ub_am");
+		else if (idx == 8)
+			ok = !strncmp(val, "run ub_boot", 11) &&
+			     (!val[11] || val[11] == ';' || val[11] == ' ');
+		else
+			ok = !strcmp(val, keq + 1);
+		if (veol)
+			*veol = '\n';
+		if (!ok)
 			return false;
 	}
 	return true;
@@ -1507,6 +1543,10 @@ static const struct zwrt_part_desc g_board_ro_parts[] = {
 
 static noinline bool resolve_named_or_locked_part(const char *target, u32 *off_out, u32 *sz_out, bool *writable_out)
 {
+	u32 sa = UBOOT_SLOT_A_OFF, sb = UBOOT_SLOT_B_OFF;
+#if ZWRT_USE_MTD1_CFG_POOL
+	u32 co = ZWRT_CFG_POOL_OFF, cs = ZWRT_CFG_POOL_SIZE;
+#endif
 	const struct {
 		char name[16];
 		u32 off;
@@ -1517,10 +1557,10 @@ static noinline bool resolve_named_or_locked_part(const char *target, u32 *off_o
 		{ "factory-22m",     0x00000000U, BOARD_FENCE_START },
 		{ "full-flash",      0x00000000U, ZWRT_FLASH_TOTAL },
 		{ "full-256m",       0x00000000U, ZWRT_FLASH_TOTAL },
-		{ "uboot-slots",     UBOOT_SLOT_A_OFF, (UBOOT_SLOT_B_OFF + UBOOT_SLOT_SIZE) - UBOOT_SLOT_A_OFF },
+		{ "uboot-slots",     sa, (sb + UBOOT_SLOT_SIZE) - sa },
 #if ZWRT_USE_MTD1_CFG_POOL
-		{ "syzygy-cfg",      ZWRT_CFG_POOL_OFF, ZWRT_CFG_POOL_SIZE },
-		{ "uboot-zwrt-meta", ZWRT_CFG_POOL_OFF, ZWRT_CFG_POOL_SIZE },
+		{ "syzygy-cfg",      co, cs },
+		{ "uboot-zwrt-meta", co, cs },
 #else
 		{ "uboot-zwrt-meta", ZWRT_BOOTMETA_OFF, ZWRT_BOOTMETA_SIZE },
 		{ "uboot-g76m-meta", ZWRT_BOOTMETA_OFF, ZWRT_BOOTMETA_SIZE },
@@ -2085,24 +2125,25 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 	if (route_is(is_get, path, "/env/stock")) {
 		u8 *scratch = (u8 *)ZWRT_DUMP_SCRATCH_ADDR;
 		static char stxt[12288];
+		u32 env_sz = UBOOT_STOCK_ENV_SIZE;
 		u32 stored_crc, calc_crc, pos_t = 0, cnt = 0, off = 4;
 		bool crc_ok, chain_ok;
 		int pos;
 
-		if (zx_nand_read_skip_bad(UBOOT_STOCK_ENV_OFF, UBOOT_STOCK_ENV_SIZE, scratch, UBOOT_STOCK_ENV_SIZE)) {
+		if (zx_nand_read_skip_bad(UBOOT_STOCK_ENV_OFF, env_sz, scratch, env_sz)) {
 			http_json_err(s, 500, "stock env read err");
 			return;
 		}
 		stored_crc = le32_to_cpup((const __le32 *)scratch);
-		calc_crc   = crc32(0, scratch + 4, UBOOT_STOCK_ENV_SIZE - 4U);
+		calc_crc   = crc32(0, scratch + 4, env_sz - 4U);
 		crc_ok     = (stored_crc == calc_crc);
 
 		stxt[0] = '\0';
-		while (off < UBOOT_STOCK_ENV_SIZE && scratch[off] != 0x00U && scratch[off] != 0xffU) {
+		while (off < env_sz && scratch[off] != 0x00U && scratch[off] != 0xffU) {
 			u32 slen = 0;
-			while (off + slen < UBOOT_STOCK_ENV_SIZE && scratch[off + slen] != 0x00U)
+			while (off + slen < env_sz && scratch[off + slen] != 0x00U)
 				slen++;
-			if (!slen || off + slen >= UBOOT_STOCK_ENV_SIZE)
+			if (!slen || off + slen >= env_sz)
 				break;
 			if (memchr(scratch + off, '=', slen) && pos_t + slen + 2 < sizeof(stxt)) {
 				memcpy(stxt + pos_t, scratch + off, slen);
@@ -2125,9 +2166,11 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 	if (route_is(is_post, path, "/env/export-stock")) {
 		static char in_txt[TCP_POST_BODY_MAX + 1];
 		static char norm_txt[8192];
+		char cbuf[UB_CHAIN_BUF_SZ];
 		char heal_s[8] = "";
-		bool heal = true;
+		bool heal = true, healed_all = false;
 		u8 *scratch = (u8 *)ZWRT_DUMP_SCRATCH_ADDR;
+		u32 env_sz = UBOOT_STOCK_ENV_SIZE;
 		u32 bpos = 4, npos = 0, cnt = 0;
 		const char *p;
 		__le32 crc_le;
@@ -2135,8 +2178,10 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 
 		req_param("text", in_txt, sizeof(in_txt));
 		if (req_param("heal_chain", heal_s, sizeof(heal_s))) heal = req_flag1("heal_chain");
+		if (heal)
+			build_ub_chain_nul(cbuf);
 
-		memset(scratch, 0, UBOOT_STOCK_ENV_SIZE);
+		memset(scratch, 0, env_sz);
 		norm_txt[0] = '\0';
 		p = in_txt;
 		while (*p) {
@@ -2152,7 +2197,7 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 				bool skip_for_heal = false;
 				if (heal) {
 					const char *kv;
-					for (kv = g_ub_chain_nul; *kv; kv += strlen(kv) + 1) {
+					for (kv = cbuf; *kv; kv += strlen(kv) + 1U) {
 						const char *keq = strchr(kv, '=');
 						if (keq && (size_t)(keq - kv) == klen && !strncmp(p, kv, klen)) {
 							skip_for_heal = true;
@@ -2161,7 +2206,7 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 					}
 				}
 				if (!skip_for_heal) {
-					if (bpos + llen + 2U >= UBOOT_STOCK_ENV_SIZE) {
+					if (bpos + llen + 2U >= env_sz) {
 						http_json_err(s, 400, "env exceeds partition");
 						return;
 					}
@@ -2183,30 +2228,38 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 		}
 		if (heal) {
 			const char *kv;
-			for (kv = g_ub_chain_nul; *kv; kv += strlen(kv) + 1) {
+			healed_all = true;
+			for (kv = cbuf; *kv; kv += strlen(kv) + 1U) {
 				size_t el = strlen(kv);
-				if (bpos + (u32)el + 2U >= UBOOT_STOCK_ENV_SIZE)
+				if (bpos + (u32)el + 2U >= env_sz) {
+					healed_all = false;
 					break;
+				}
 				memcpy(scratch + bpos, kv, el + 1U);
 				bpos += (u32)el + 1U;
-				npos += snprintf(norm_txt + npos, sizeof(norm_txt) - npos, "%s\n", kv);
+				if (npos + el + 2U < sizeof(norm_txt)) {
+					memcpy(norm_txt + npos, kv, el);
+					npos += (u32)el;
+					norm_txt[npos++] = '\n';
+					norm_txt[npos] = '\0';
+				}
 				cnt++;
 			}
 		}
 		scratch[bpos] = '\0';
-		g_staged_env_crc = crc32(0, scratch + 4, UBOOT_STOCK_ENV_SIZE - 4U);
+		g_staged_env_crc = crc32(0, scratch + 4, env_sz - 4U);
 		crc_le = cpu_to_le32(g_staged_env_crc);
 		memcpy(scratch, &crc_le, 4);
-		zwrt_sha256_to_hex(scratch, UBOOT_STOCK_ENV_SIZE, g_staged_env_sha);
+		zwrt_sha256_to_hex(scratch, env_sz, g_staged_env_sha);
 		g_staged_env_valid = true;
 		oplog_add("ENV", "built %uKiB stock env.bin (crc=0x%08x, vars=%u)",
-			  UBOOT_STOCK_ENV_SIZE / 1024U, g_staged_env_crc, cnt);
+			  env_sz / 1024U, g_staged_env_crc, cnt);
 
 		pos = snprintf(out, sizeof(out),
 			       "{\"ok\":true,\"size\":%u,\"crc32\":\"0x%08x\",\"sha256\":\"%s\","
 			       "\"vars\":%u,\"chain_ok\":%s,\"text\":\"",
-			       UBOOT_STOCK_ENV_SIZE, g_staged_env_crc, g_staged_env_sha,
-			       cnt, jb(check_ub_chain_in_text(norm_txt)));
+			       env_sz, g_staged_env_crc, g_staged_env_sha,
+			       cnt, jb(healed_all || check_ub_chain_in_text(norm_txt)));
 		http_send_escaped_tail(s, out, pos, sizeof(out), norm_txt);
 		return;
 	}
@@ -2691,18 +2744,21 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 		u8 *scratch = (u8 *)ZWRT_DUMP_SCRATCH_ADDR;
 		char sha_boot[65], sha_slot[65];
 		ulong t0 = get_timer(0), ms1;
+		u32 boot_len = UBOOT_STOCK_ENV_OFF;
+		u32 sa = UBOOT_SLOT_A_OFF;
+		u32 slot_len = (boot_len > sa) ? (boot_len - sa) : UBOOT_SLOT_SIZE;
 
-		if (zx_nand_read_skip_bad(0, 0x00280000U, scratch, 0x00280000U)) {
+		if (zx_nand_read_skip_bad(0, boot_len, scratch, boot_len)) {
 			http_json_err(s, 500, "boot read err");
 			return;
 		}
-		zwrt_sha256_to_hex(scratch, 0x00280000U, sha_boot);
+		zwrt_sha256_to_hex(scratch, boot_len, sha_boot);
 		ms1 = get_timer(t0);
-		zwrt_sha256_to_hex(scratch + UBOOT_SLOT_A_OFF, 0x000c0000U, sha_slot);
+		zwrt_sha256_to_hex(scratch + sa, slot_len, sha_slot);
 		http_json_okf(s, "{\"ok\":true,\"mode\":\"fenced-" BOARD_SLUG "\","
-			      "\"boot_2_5m\":{\"off\":\"0x00000000\",\"size\":2621440,\"ms\":%lu,\"sha256\":\"%s\"},"
-			      "\"uboot_slots_768k\":{\"off\":\"0x001c0000\",\"size\":786432,\"sha256\":\"%s\"}}\n",
-			      ms1, sha_boot, sha_slot);
+			      "\"boot_2_5m\":{\"off\":\"0x00000000\",\"size\":%u,\"ms\":%lu,\"sha256\":\"%s\"},"
+			      "\"uboot_slots_768k\":{\"off\":\"0x%08x\",\"size\":%u,\"sha256\":\"%s\"}}\n",
+			      boot_len, ms1, sha_boot, sa, slot_len, sha_slot);
 		return;
 	}
 
@@ -3171,7 +3227,7 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 				return;
 			}
 			dsize = be32_to_cpu(hdr32[3]);
-			if (64U + dsize > g_up.size ||
+			if (g_up.size < 64U || dsize > g_up.size - 64U ||
 			    !zwrt_find_ip_record_offset(img, 64U, 64U + dsize, &hit_off)) {
 				http_json_err(s, 400, "no ZWRTIP0");
 				return;

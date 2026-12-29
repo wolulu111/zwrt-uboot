@@ -4661,7 +4661,7 @@
       "soc_tag": "zx279133",
       "is_zx279132": 0,
       "mtd1_size": 2097152,
-      "stock_env_size": 131072,
+      "stock_env_size": 524288,
       "nand_page_size": 2048,
       "ext_phy_mdio_bus": 1,
       "ext_phy_addr": 5,
@@ -7748,6 +7748,285 @@
       ]
     },
     {
+      "slug": "g301",
+      "vendor": "zte",
+      "raw_model": "g301",
+      "openwrt_device": "zte_g301",
+      "is_probe_edition": 0,
+      "is_generic_probe": 0,
+      "target_name": "zte_g301",
+      "probe_target_name": "zte_g301_probe",
+      "prod_defconfig": "zte_g301_defconfig",
+      "probe_defconfig": "zte_g301_probe_defconfig",
+      "prod_uimg_stem": "g301-zx279132",
+      "probe_uimg_stem": "g301-zx279132-probe-ro",
+      "probe_banner_name": "g301 ZX279132 [PROBE-RO]",
+      "probe_prompt": "G301-PROBE> ",
+      "covers_variants": [
+        "ZTE ZXHN G301 (vid=163, ZX279132, 1 GiB DDR, 256 MiB 2K-page SPI-NAND, OEM G301V9.020200309 / U-Boot 2016.01-rc3)"
+      ],
+      "kconfig_sym": "ZWRT_BOARD_G301",
+      "dts_file": "zx279132-zte-g301.dts",
+      "dts_sha256": "9522329a7315ac168f248f66da820d0a1d8ccfb2e76e336e9f30e9bcf93f0d00",
+      "uboot_dts_stem": "zx279132-zte-g301-uboot",
+      "model": "ZTE ZXHN G301",
+      "compatibles": [
+        "zte,g301",
+        "zte,zx279132"
+      ],
+      "soc": "ZX279132",
+      "soc_tag": "zx279132",
+      "is_zx279132": 1,
+      "mtd1_size": 3145728,
+      "stock_env_size": 131072,
+      "nand_page_size": 2048,
+      "ext_phy_mdio_bus": 0,
+      "ext_phy_addr": 1,
+      "has_ext_lan1": 1,
+      "has_ge_port0": 0,
+      "ge0_silk_lan": 1,
+      "bdinfo_vid": 163,
+      "banner_name": "g301 ZX279132",
+      "prompt": "G301-UBoot> ",
+      "secmon_start": 3203923968,
+      "dram_top": 3221225472,
+      "lan1_mux_oe_gpio": -1,
+      "lan1_mux_sel_gpio": -1,
+      "lan1_mux_sel_val": 0,
+      "recovery_reset_only": 0,
+      "gephy_led_polar_inv": 0,
+      "sfc_cs_off": 60,
+      "sfc_cs_mask": 536870912,
+      "has_zx279201": 0,
+      "ssp0_cfg_default": 120,
+      "ssp0_has_p1_1": 1,
+      "primary_xmac": 1,
+      "primary_hw_port": 6,
+      "serdes_lane": 1,
+      "woe_ext_32b": 0,
+      "ge_silk_lan": [
+        2,
+        3,
+        4
+      ],
+      "phy_rst_gpio": -1,
+      "phy_rst_active_low": 1,
+      "phy_rst_release_only": 1,
+      "pad_cfg": [],
+      "led_is_sr": 0,
+      "sr_data_gpio": 23,
+      "sr_clk_gpio": 26,
+      "sr_latch_gpio": 27,
+      "sr_num_leds": 16,
+      "sr_has_map": 0,
+      "sr_role_bits": [
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1
+      ],
+      "sr_named_leds": [],
+      "gpio_leds": [
+        {
+          "name": "power",
+          "gpio": 50,
+          "active_low": 1,
+          "default_on": 1,
+          "role": 0
+        },
+        {
+          "name": "system",
+          "gpio": 23,
+          "active_low": 1,
+          "default_on": 0,
+          "role": -1
+        },
+        {
+          "name": "pon",
+          "gpio": 29,
+          "active_low": 1,
+          "default_on": 0,
+          "role": 1
+        },
+        {
+          "name": "los",
+          "gpio": 30,
+          "active_low": 1,
+          "default_on": 0,
+          "role": 2
+        },
+        {
+          "name": "olt",
+          "gpio": 6,
+          "active_low": 1,
+          "default_on": 0,
+          "role": -1
+        },
+        {
+          "name": "phone",
+          "gpio": 13,
+          "active_low": 1,
+          "default_on": 0,
+          "role": 7
+        },
+        {
+          "name": "mgmt",
+          "gpio": 38,
+          "active_low": 1,
+          "default_on": 0,
+          "role": -1
+        },
+        {
+          "name": "wlan",
+          "gpio": 47,
+          "active_low": 1,
+          "default_on": 0,
+          "role": 4
+        },
+        {
+          "name": "usb",
+          "gpio": 65,
+          "active_low": 1,
+          "default_on": 0,
+          "role": 6
+        },
+        {
+          "name": "lan1",
+          "gpio": 37,
+          "active_low": 1,
+          "default_on": 0,
+          "role": 9
+        },
+        {
+          "name": "lan2",
+          "gpio": 69,
+          "active_low": 1,
+          "default_on": 0,
+          "role": 10
+        },
+        {
+          "name": "lan3",
+          "gpio": 70,
+          "active_low": 1,
+          "default_on": 0,
+          "role": 11
+        },
+        {
+          "name": "lan4",
+          "gpio": 71,
+          "active_low": 1,
+          "default_on": 0,
+          "role": 12
+        }
+      ],
+      "keys": [
+        {
+          "name": "reset",
+          "gpio": 26,
+          "active_low": 1,
+          "source": "zwrt-dts"
+        }
+      ],
+      "reset_key_gpio": 26,
+      "reset_key_active_low": 1,
+      "fence_start": 24117248,
+      "fence_end": 267386880,
+      "ro_hole_start": 0,
+      "ro_hole_end": 0,
+      "ro_hole_count": 1,
+      "has_dts_tail_bbt": 1,
+      "def_kern_off": 24117248,
+      "def_kern_size": 12582912,
+      "def_ubi_off": 37748736,
+      "def_ubi_size": 109051904,
+      "bootmeta_off": 2752512,
+      "has_dedicated_bootmeta": 0,
+      "layout_name": "zwrt-g301-dts",
+      "user_parts": [
+        {
+          "name": "kernel",
+          "offset": 24117248,
+          "size": 12582912,
+          "dts_read_only": false,
+          "is_ubi": false
+        },
+        {
+          "name": "rootfs",
+          "offset": 37748736,
+          "size": 109051904,
+          "dts_read_only": false,
+          "is_ubi": true
+        },
+        {
+          "name": "rootfs_data",
+          "offset": 146800640,
+          "size": 120586240,
+          "dts_read_only": false,
+          "is_ubi": true
+        }
+      ],
+      "ro_parts": [
+        {
+          "name": "u-boot",
+          "offset": 0,
+          "size": 3145728,
+          "dts_read_only": true,
+          "is_ubi": false
+        },
+        {
+          "name": "others",
+          "offset": 3145728,
+          "size": 2097152,
+          "dts_read_only": true,
+          "is_ubi": false
+        },
+        {
+          "name": "parameter tags",
+          "offset": 5242880,
+          "size": 2097152,
+          "dts_read_only": true,
+          "is_ubi": false
+        },
+        {
+          "name": "wlan",
+          "offset": 7340032,
+          "size": 2097152,
+          "dts_read_only": true,
+          "is_ubi": false
+        },
+        {
+          "name": "usercfg",
+          "offset": 9437184,
+          "size": 8388608,
+          "dts_read_only": true,
+          "is_ubi": false
+        },
+        {
+          "name": "dbus",
+          "offset": 17825792,
+          "size": 6291456,
+          "dts_read_only": true,
+          "is_ubi": false
+        },
+        {
+          "name": "bbt_reserved",
+          "offset": 267386880,
+          "size": 1048576,
+          "dts_read_only": true,
+          "is_ubi": false
+        }
+      ]
+    },
+    {
       "slug": "g100",
       "vendor": "zte",
       "raw_model": "g100",
@@ -8299,6 +8578,17 @@
       "is_zx279132": 1,
       "is_generic_probe": 0,
       "model": "ZTE ZXHN HX5-FM1Pro [Per-Board PROBE-RO]"
+    },
+    {
+      "slug": "g301_probe",
+      "board_slug": "g301",
+      "target_name": "zte_g301_probe",
+      "defconfig": "zte_g301_probe_defconfig",
+      "uimg_stem": "g301-zx279132-probe-ro",
+      "soc": "ZX279132",
+      "is_zx279132": 1,
+      "is_generic_probe": 0,
+      "model": "ZTE ZXHN G301 [Per-Board PROBE-RO]"
     },
     {
       "slug": "g100_probe",
@@ -8899,6 +9189,17 @@
       "is_zx279132": 1,
       "is_generic_probe": 0,
       "model": "ZTE ZXHN HX5-FM1Pro [Per-Board PROBE-RO]"
+    },
+    {
+      "slug": "g301_probe",
+      "board_slug": "g301",
+      "target_name": "zte_g301_probe",
+      "defconfig": "zte_g301_probe_defconfig",
+      "uimg_stem": "g301-zx279132-probe-ro",
+      "soc": "ZX279132",
+      "is_zx279132": 1,
+      "is_generic_probe": 0,
+      "model": "ZTE ZXHN G301 [Per-Board PROBE-RO]"
     },
     {
       "slug": "g100_probe",

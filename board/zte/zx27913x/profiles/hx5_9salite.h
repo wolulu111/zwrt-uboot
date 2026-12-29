@@ -18,7 +18,7 @@
 #define BOARD_LAYOUT_NAME         "zwrt-hx5_9salite-dts"
 #define BOARD_IS_ZX279132         0
 #define BOARD_MTD1_SIZE           0x00200000U
-#define BOARD_STOCK_ENV_SIZE      0x00020000U
+#define BOARD_STOCK_ENV_SIZE      0x00080000U
 #define BOARD_NAND_PAGE_SIZE      2048U
 #define BOARD_EXT_PHY_MDIO_BUS    0x1U
 #define BOARD_EXT_PHY_ADDR        0x5U

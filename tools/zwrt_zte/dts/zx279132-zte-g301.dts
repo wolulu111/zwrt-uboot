@@ -1,0 +1,389 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+/*
+ * Device Tree for ZTE ZXHN G301 (ZX279132 quad-core A53, vid=163,
+ * 1 GiB DDR, 256 MiB SPI-NAND W25N02KVZEIR, 2K page / 128K erase).
+ *
+ * Sysupgrade-capable profile: ZWRT partition layout after mtd5 `dbus`,
+ * first 23 MiB OEM region (u-boot..dbus) stays read-only.
+ * Confirmed from OEM stock_fdt.dtb, /proc/cmdline, /proc/mtd, /proc/iomem:
+ *   - mem=1024M patch=bef80000, vid=163, bootm 0x88000240#conf@132SG
+ *   - part@256 layout, 0x00000000..0x01700000 (23 MiB) factory RO region
+ *
+ * Board facts verified on live hardware 2026-12-26..28:
+ *   - Wi-Fi: MT7916 DBDC on PCIe0 (0000:01:00.0, 14c3:7906), WOE topo
+ *     zx279132-1hif-dual-mt7916; caldata from mtd3(wlan) JFFS2 ->
+ *     /tmp/zte-wlan/mt7916_eeprom.bin.
+ *   - USB: one white USB 2.0 port (OEM portinfo usb=1) -> &usb3 only.
+ *   - LAN: 2.5G RTL8226 (mdio0 addr 1, C45) -> lan1; GE PHY 11..13 -> lan2..4.
+ *   - PON: GN28L95 BOSA on &i2c0 with txp-gpios (gpio2.2) and opsd-gpios
+ *     (gpio2.1), verified to XG-PON O5 + PPPoE.
+ *   - LEDs: 13 active-low GPIO LEDs; Reset: GPIO26 active-low. All captured
+ *     by experiment (Linux gpio sweep + U-Boot zwrtkey/mw), cross-checked
+ *     against the OEM zxic LED table shared with HX5-FM1Pro.
+ * The first 23 MiB OEM region is declared read-only; ZWRT kernel/rootfs/
+ * rootfs_data partitions are writable for sysupgrade (persistence verified
+ * on live hardware: ubinfo -a, /overlay writable, power-cycle and repeated
+ * sysupgrade with settings kept).
+ *
+ * Crash pins ("雷脚", GPIOs that freeze/reboot the SoC when poked raw):
+ *   Determined experimentally on live hardware (Linux gpio sweep, raw GPIO
+ *   pokes caused IRQ storms / hard freezes / instant reboot) and
+ *   cross-checked against the upstream ZWRT G100/G7615 documentation:
+ *     - GPIO25, GPIO34 (PON BOSA TX_DIS / "txp"), GPIO35 (PON BEN),
+ *       GPIO58: PON/BOSA related, hard freeze when driven by userspace.
+ *     - GPIO9, GPIO10: PWM / SoC Vcore control, reboot on poke.
+ *     - GPIO28, GPIO41, GPIO42: undocumented SoC-internal, freeze on poke.
+ *     - GPIO52-57: SPI-NAND flash control lines, flash corruption risk.
+ *   Rule: these pins must only ever be driven by their kernel drivers
+ *   (pon_port txp/opsd, spi-nand, pwm), never by userspace (gpio sweep
+ *   tools, LED experiments, U-Boot mw). GPIO34/33 are safe in practice
+ *   only because pon_port claims them via txp-gpios/opsd-gpios.
+ */
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
+#include "zx279132-xgpon-onu.dtsi"
+
+/ {
+	model = "ZTE ZXHN G301";
+	compatible = "zte,g301", "zte,zx279132";
+
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x0 0x80000000 0x0 0x40000000>;
+	};
+
+	reserved-memory {
+		/* 1 GiB DDR EL3 patch=bef80000 (same as ZTE G100 and G301 zwrt-uboot). */
+		/delete-node/ buffer@9ef80000;
+
+		/* 32 MiB WOE Wi-Fi hardware offload DDR (MTK DBDC, 16B descriptors). */
+		woe_ddr_reserved: buffer@93000000 {
+			reg = <0x0 0x93000000 0x0 0x02000000>;
+			no-map;
+		};
+
+		linux_cma: linux,cma {
+			compatible = "shared-dma-pool";
+			reusable;
+			size = <0x0 0x02000000>;
+			alignment = <0x0 0x00200000>;
+			alloc-ranges = <0x0 0x95000000 0x0 0x06a00000>;
+			linux,cma-default;
+		};
+
+		uboot_el3_stack_reserved: buffer@bcc70000 {
+			reg = <0x0 0xbcc70000 0x0 0x00010000>;
+		};
+
+		secmon_reserved: buffer@bef80000 {
+			reg = <0x0 0xbef80000 0x0 0x01080000>;
+			no-map;
+		};
+	};
+
+	soc {
+		bdinfo@0 {
+			compatible = "zxic,zx279133-board", "zxic,zx-board";
+			board_info_id = <163>; /* OEM vid=163 */
+			board_info_name = "G301", "V1.0";
+			/* 2.5G RJ45 uses an external Realtek PHY (same design as
+			 * HX5-FM1Pro); PHY ID 001c:c849 (RTL8226) detected on live HW. */
+			outerphy_desc_name = "", "phy_RTL8226", "";
+		};
+	};
+
+	/*
+	 * Front-panel LEDs, all active-low, verified on live hardware 2026-12-27
+	 * (ZWRT gpio sweep + U-Boot DO/W1S-W1C register toggling; G301 shares the
+	 * OEM zxic LED table with HX5-FM1Pro: pon/los/power/lan1..4/usb/wlan/
+	 * phone/olt pin IDs are identical between both boards).
+	 */
+	leds {
+		compatible = "gpio-leds";
+
+		led-power {
+			gpios = <&gpio3 2 GPIO_ACTIVE_LOW>;
+			function = "power";
+			default-state = "on";
+		};
+
+		/* OEM table calls gpio1.7 LED_NET; G301 panel labels it "系统". */
+		led-system {
+			gpios = <&gpio1 7 GPIO_ACTIVE_LOW>;
+			function = "system";
+			/* Kernel-level heartbeat: survives any base-files revert
+			 * and matches the maintainer rule of not touching the
+			 * shared zx279133 01_leds script. */
+			linux,default-trigger = "heartbeat";
+		};
+
+		led-pon {
+			gpios = <&gpio1 13 GPIO_ACTIVE_LOW>;
+			function = "pon"; /* 光纤 (PON link) */
+		};
+
+		led-los {
+			gpios = <&gpio1 14 GPIO_ACTIVE_LOW>;
+			function = "los"; /* 光信号 */
+		};
+
+		/* LED_OLT_G in the OEM kernel table = gpio0.6 = 光下联 (FTTR cascade). */
+		led-olt {
+			gpios = <&gpio0 6 GPIO_ACTIVE_LOW>;
+			function = "olt";
+		};
+
+		led-phone {
+			gpios = <&gpio0 13 GPIO_ACTIVE_LOW>;
+			function = "phone"; /* 语音 (POTS, slic present, not driven by ZWRT) */
+		};
+
+		/* OEM table has LED_WPS at gpio2.6; G301 panel labels it "网管". */
+		led-mgmt {
+			gpios = <&gpio2 6 GPIO_ACTIVE_LOW>;
+			function = "mgmt";
+		};
+
+		led-wlan {
+			gpios = <&gpio2 15 GPIO_ACTIVE_LOW>;
+			function = LED_FUNCTION_WLAN;
+			linux,default-trigger = "phy0tpt";
+		};
+
+		led-usb {
+			gpios = <&gpio4 1 GPIO_ACTIVE_LOW>;
+			function = LED_FUNCTION_USB;
+			linux,default-trigger = "usbport";
+			trigger-sources = <&usb3_port1>;
+		};
+
+		led-lan1 {
+			gpios = <&gpio2 5 GPIO_ACTIVE_LOW>;
+			function = "lan1";
+		};
+
+		/* LAN2..4 = gpio4.5..7; muxed away in U-Boot, verified under Linux. */
+		led-lan2 {
+			gpios = <&gpio4 5 GPIO_ACTIVE_LOW>;
+			function = "lan2";
+		};
+
+		led-lan3 {
+			gpios = <&gpio4 6 GPIO_ACTIVE_LOW>;
+			function = "lan3";
+		};
+
+		led-lan4 {
+			gpios = <&gpio4 7 GPIO_ACTIVE_LOW>;
+			function = "lan4";
+		};
+	};
+
+	/*
+	 * Keys: single front-panel Reset, GPIO26 (gpio1.10) active-low —
+	 * verified via U-Boot zwrtkey DI bitmap flip (e7d7 -> e3d7, bit 10).
+	 * Same KEY_RESTORE GPIO as HX5-FM1Pro. No WPS/WLAN keys fitted.
+	 */
+	keys {
+		compatible = "gpio-keys";
+
+		reset {
+			label = "reset";
+			linux,code = <KEY_RESTART>;
+			gpios = <&gpio1 10 GPIO_ACTIVE_LOW>;
+			debounce-interval = <60>;
+		};
+	};
+};
+
+/* MTK MT7916 DBDC Wi-Fi: single-HIF on PCIe0 (14c3:7906) + 0-CPU WOE offload. */
+&msi0 { status = "okay"; };
+
+&pcie0 {
+	status = "okay";
+
+	pcie@0,0 {
+		device_type = "pci";
+		reg = <0x0000 0 0 0 0>;
+		#address-cells = <3>;
+		#size-cells = <2>;
+		ranges;
+
+		wifi@0,0 {
+			compatible = "mediatek,mt76";
+			reg = <0x0000 0 0 0 0>;
+			/*
+			 * MT7916 primary endpoint (0000:01:00.0, 14c3:7906);
+			 * staged in preinit by 86_zte_wlan_caldata from JFFS2
+			 * "wlan" partition. Falls back to eFuse/default if missing.
+			 */
+			mediatek,eeprom-file = "mediatek/mt7916_eeprom.bin";
+		};
+	};
+};
+
+&msi1 { status = "disabled"; };
+&pcie1 { status = "disabled"; };
+&msi2 { status = "disabled"; };
+&pcie2 { status = "disabled"; };
+&woe {
+	memory-region = <&woe_ddr_reserved>;
+	status = "okay";
+};
+
+/* OEM /proc/capability/portinfo: usb=1, white USB 2.0 port -> &usb3
+ * (0x15010000, 480 Mbps xHCI) per the verified F7615MV30 controller mapping;
+ * &usb2 (0x15008000, USB 3.0) has no physical port and stays disabled. */
+&usb3 { status = "okay"; };
+&usb2 { status = "disabled"; };
+
+/* Hardware I2C0 (p0-7/p0-8) carries the onboard GN28L95 BOSA DDM EEPROM.
+ * Live-HW verified: LOS=0 PLL=1 CDR=1 with fiber attached, but DDM reported
+ * "bus=unavailable" until i2c0 was enabled. With i2c0 up, DDM works and
+ * calibration (bob_GN28L95_gpon.bin) applies (live-verified 2026-12-28).
+ *
+ * txp/opsd follow the G100/G7615 reference wiring (same GN28L9x BOSA family):
+ *   - txp-gpios = gpio2.2 (GPIO34, active-low): BOSA TX_DIS hardware enable.
+ *     Live evidence: poking GPIO34 in Linux caused an IRQ storm/freezes, and
+ *     without it claimed here the PON MAC syncs downstream (O3, PLOAM rx>0)
+ *     but never bursts upstream (PLOAM tx=0) — TX was never hardware-enabled.
+ *     Claiming it via the PON driver (as on G100/G7615) hands the pin to the
+ *     proper owner instead of raw GPIO access.
+ *   - opsd-gpios = gpio2.1 (GPIO33, active-low): optical power-fall detect.
+ * XG-PON APD boost is auto-detected over i2c0 by the dual-BoB driver. */
+&i2c0 { status = "okay"; };
+
+&pon_port {
+	txp-gpios = <&gpio2 2 GPIO_ACTIVE_LOW>;
+	opsd-gpios = <&gpio2 1 GPIO_ACTIVE_LOW>;
+	zte,pri-i2c = <&i2c0>;
+};
+
+&spifc {
+	status = "okay";
+
+	flash@0 {
+		compatible = "spi-nand";
+		reg = <0>;
+		partitions-only;
+		spi-max-frequency = <50000000>;
+		spi-tx-bus-width = <1>;
+		spi-rx-bus-width = <1>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			/*
+			 * Exact copy of OEM stock_fdt.dtb "part@256" layout
+			 * (verified byte-identical on both G301 units, incl. /proc/mtd)
+			 * up to `dbus`; 256 MiB flash. Partitions after `dbus` follow
+			 * the ZWRT layout (same shape as upstream G100/G7615) to enable
+			 * sysupgrade; the first 23 MiB OEM region stays read-only.
+			 */
+			partition@0 {
+				label = "u-boot";
+				reg = <0x00000000 0x00300000>;
+				read-only;
+			};
+
+			partition@300000 {
+				label = "others";
+				reg = <0x00300000 0x00200000>;
+				read-only;
+			};
+
+			partition@500000 {
+				label = "parameter tags";
+				reg = <0x00500000 0x00200000>;
+				read-only;
+			};
+
+			partition@700000 {
+				label = "wlan";
+				reg = <0x00700000 0x00200000>;
+				read-only;
+			};
+
+			partition@900000 {
+				label = "usercfg";
+				reg = <0x00900000 0x00800000>;
+				read-only;
+			};
+
+			partition@1100000 {
+				label = "dbus";
+				reg = <0x01100000 0x00600000>;
+				read-only;
+			};
+
+			/*
+			 * ZWRT layout (byte-identical to the ZWRT U-Boot DTS
+			 * partitions after `dbus`; replaces the OEM A/B slots
+			 * kernel1/kernel2/framework/framework1/plugin_data so
+			 * sysupgrade can flash kernel+rootfs+rootfs_data).
+			 * Upstream G100 (256 MiB) and G7615 use the same shape.
+			 */
+			partition@1700000 {
+				label = "kernel";
+				reg = <0x01700000 0x00c00000>;
+			};
+
+			partition@2300000 {
+				label = "bootmeta";
+				reg = <0x02300000 0x00100000>;
+				read-only;
+			};
+
+			partition@2400000 {
+				compatible = "linux,ubi";
+				label = "rootfs";
+				reg = <0x02400000 0x06800000>;
+			};
+
+			partition@8c00000 {
+				label = "rootfs_data";
+				reg = <0x08c00000 0x07300000>;
+			};
+
+			partition@ff00000 {
+				label = "bbt_reserved";
+				reg = <0x0ff00000 0x00100000>;
+				read-only;
+			};
+		};
+	};
+};
+
+/* 2.5G RJ45 (panel 口1): external Realtek RTL8226 on mdio0 addr 1, Clause 45.
+ * Live-HW evidence: zx279133-mdio scanned "PHY addr=0 ID=001c:c849" and
+ * "PHY addr=1 ID=001c:c849" (RTL8226 answers on both); HX5-FM1Pro precedent
+ * uses reg=<1> c45. MAC side: XMAC1 + XPCS1 + UNI SerDes lane1 (2500base-x)
+ * from zx279132-xgpon-onu.dtsi, unchanged. */
+&mdio0 {
+	rtl8226: ethernet-phy@1 {
+		compatible = "ethernet-phy-ieee802.3-c45";
+		reg = <0x1>;
+	};
+};
+
+&nppt {
+	label = "lan1";
+	phy-handle = <&rtl8226>;
+};
+
+/*
+ * Panel RJ45 numbering (live-HW verified 2026-12-27, dc60d006 + link tests):
+ * 口1 = 2.5G nppt -> lan1; 口2 = port@1 (PHY11) -> lan2;
+ * 口3 = port@2 (PHY12) -> lan3; 口4 = port@3 (PHY13) -> lan4.
+ * GE port registers are reversed vs panel order; rename to match panel.
+ */
+&direct_ge_ports {
+	port@1 { label = "lan2"; };
+	port@2 { label = "lan3"; };
+	port@3 { label = "lan4"; };
+};

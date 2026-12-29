@@ -63,6 +63,20 @@ MTD1_PROFILE_2M_512K = {
     "cfg_pool_size": 0x020000,
 }
 
+# 2 MiB + 512 KiB Env boards whose factory Stage-2 runs past 0x0e0000 (e.g.
+# CMDC HX5-9saLite ends at 0x126660): only the 256 KiB tail window is free, so
+# both slots alias 0x140000 and there is no G76P/ZWPT cfg pool.
+MTD1_PROFILE_2M_TAIL = {
+    "name": "2m-tail",
+    "slot_a": 0x140000,
+    "guard1": 0x140000,
+    "slot_b": 0x140000,
+    "guard2": 0x180000,
+    "env_scan_min": 0x180000,
+    "cfg_pool_off": 0,
+    "cfg_pool_size": 0,
+}
+
 # Stage-1 K*1024 partial-verify ARM64 instruction signature (from SOBS v1.0 audit)
 S1_K1024_INSNS = struct.pack(
     "<6I",
@@ -81,7 +95,7 @@ def make_chainload_vars(profile: dict, use_bootm_go: bool = False) -> dict:
         "ub_go":   f"dcache flush; icache flush; {go_cmd}",
         "ub_a":    "run ub_ra ub_v ub_l ub_go",
         "ub_b":    "run ub_rb ub_v ub_l ub_go",
-        "ub_boot": "run ub_a; run ub_b",
+        "ub_boot": "run ub_a" if profile["slot_a"] == profile["slot_b"] else "run ub_a; run ub_b",
         "bootcmd": "run ub_boot;run nandboot;zxboot",
     }
 
@@ -108,6 +122,13 @@ def find_unique_zwrt_ip(buf: bytes, start: int, end: int) -> int:
     if len(hits) != 1:
         raise ValueError(f"Expected exactly 1 ZWRTIP0/G7615IP record, found {len(hits)}")
     return hits[0]
+
+
+def _is_valid_slot_uimg(chunk: bytes) -> bool:
+    if len(chunk) < SLOT_SIZE:
+        return False
+    mg, _, _, dsz, ld, ep, _ = struct.unpack(">7I", chunk[:28])
+    return mg == 0x27051956 and ld == 0x81000000 and ep == 0x81000000 and 0 < dsz <= SLOT_SIZE - 64
 
 
 def resolve_mtd1_profile(mtd1_len: int, force_size: str = None) -> dict:
@@ -185,6 +206,27 @@ def inspect_factory_mtd1(mtd1: bytes, force_size: str = None) -> dict:
     else:
         raise ValueError("Could not locate Stage-2 '133s'/'132s' header @ 0x20010 or 0x40010!")
 
+    # 2m+512K with factory Stage-2 beyond 2m-512k Slot A -> tail-slot profile
+    if prof["name"] == "2m-512k" and env_sz == 0x80000 and env_off == 0x180000:
+        tail_a = MTD1_PROFILE_2M_TAIL["slot_a"]
+        # Classic 2m-512k slots already populated stay 2m-512k even when a short
+        # payload leaves the tail window all-FF.
+        classic_slots = (_is_valid_slot_uimg(mtd1[MTD1_PROFILE_2M_512K["slot_a"]:MTD1_PROFILE_2M_512K["slot_a"] + SLOT_SIZE]) or
+                         _is_valid_slot_uimg(mtd1[MTD1_PROFILE_2M_512K["slot_b"]:MTD1_PROFILE_2M_512K["slot_b"] + SLOT_SIZE]))
+        tail_end = s2_off
+        for pos in range(tail_a - 1, s2_off - 1, -1):
+            if mtd1[pos] != 0xff:
+                tail_end = pos + 1
+                break
+        tail_chunk = mtd1[tail_a:tail_a + SLOT_SIZE]
+        ext = mtd1[MTD1_PROFILE_2M_512K["slot_a"]:tail_end]
+        dense = bool(ext) and (sum(1 for b in ext if b != 0xff) * 100 >= len(ext) * 80)
+        if (not classic_slots and MTD1_PROFILE_2M_512K["slot_b"] < tail_end <= tail_a and dense and
+                (all(b == 0xff for b in tail_chunk) or _is_valid_slot_uimg(tail_chunk))):
+            prof = MTD1_PROFILE_2M_TAIL
+            slot_a = prof["slot_a"]
+            slot_b = prof["slot_b"]
+
     # Last non-0xFF byte before slot_a
     last_factory_used = s2_off
     for pos in range(slot_a - 1, s2_off, -1):
@@ -229,8 +271,8 @@ def inspect_factory_mtd1(mtd1: bytes, force_size: str = None) -> dict:
             chunk = mtd1[s_off:s_off + SLOT_SIZE]
             if all(b == 0xff for b in chunk):
                 continue
-            mg, _, _, dsz, ld, ep, _ = struct.unpack(">7I", chunk[:28])
-            if mg != 0x27051956 or ld != 0x81000000 or ep != 0x81000000 or 64 + dsz > SLOT_SIZE:
+            if not _is_valid_slot_uimg(chunk):
+                mg, = struct.unpack(">I", chunk[:4])
                 raise ValueError(
                     f"FAIL-CLOSED: Unknown non-0xFF data @ 0x{s_off:06x} (magic=0x{mg:08x}) — refusing to overwrite!"
                 )
@@ -333,14 +375,14 @@ def stitch_mtd1(stock_mtd1: bytes, uimg: bytes, ip_str: str, force_size: str = N
     tail_off = env_off + env_sz
 
     slot_blob = patch_uimage_ip(uimg, ip_str)
-    effective_bootm_go = use_bootm_go or (prof["name"] == "2m-512k" and not meta["has_go_cmd"])
+    effective_bootm_go = use_bootm_go or (prof["name"] in ("2m-512k", "2m-tail") and not meta["has_go_cmd"])
     chain_vars = make_chainload_vars(prof, use_bootm_go=effective_bootm_go)
     new_env   = build_env_blob(meta["env_kv"], env_sz, chain_vars=chain_vars)
 
     out = bytearray(stock_mtd1)
-    out[slot_a:guard1]  = b"\xff" * SLOT_SIZE
-    out[guard1:slot_b]  = b"\xff" * (slot_b - guard1)
-    out[slot_b:guard2]  = b"\xff" * SLOT_SIZE
+    for start, end in ((slot_a, guard1), (guard1, slot_b), (slot_b, guard2)):
+        if end > start:
+            out[start:end] = b"\xff" * (end - start)
     if not (prof["name"] == "2m-512k" and guard2 == prof["cfg_pool_off"] and
             stock_mtd1[guard2:guard2 + 4] in (b"G76P", b"ZWPT")):
         out[guard2:env_off] = b"\xff" * (env_off - guard2)
@@ -356,8 +398,8 @@ def stitch_mtd1(stock_mtd1: bytes, uimg: bytes, ip_str: str, force_size: str = N
         assert all(b == 0xff for b in out[guard2:env_off]), "Guard band 2 dirty!"
     assert out[tail_off:] == stock_mtd1[tail_off:], "Factory tail modified!"
 
-    sa = verify_slot_uimage(bytes(out[slot_a:guard1]))
-    sb = verify_slot_uimage(bytes(out[slot_b:guard2]))
+    sa = verify_slot_uimage(bytes(out[slot_a:slot_a + SLOT_SIZE]))
+    sb = verify_slot_uimage(bytes(out[slot_b:slot_b + SLOT_SIZE]))
     assert sa == sb
     return bytes(out), meta, sa
 

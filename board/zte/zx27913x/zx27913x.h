@@ -72,19 +72,26 @@
  * slots @ 0x0e0000/0x120000, cfg @ 0x160000) vs 2m-128k (128 KiB stock Env @ 0x180000,
  * slots @ 0x100000/0x140000, cfg @ 0x1a0000), failing closed if stock Env CRC32 is unverified.
  */
-u32  zx_mtd1_slot_a_off(void);
-u32  zx_mtd1_slot_b_off(void);
-u32  zx_mtd1_cfg_pool_off(void);
-u32  zx_mtd1_cfg_pool_size(void);
-u32  zx_mtd1_stock_env_size(void);
-bool zx_mtd1_layout_verified(void);
-#define UBOOT_SLOT_A_OFF         zx_mtd1_slot_a_off()
-#define UBOOT_SLOT_B_OFF         zx_mtd1_slot_b_off()
+struct zx_mtd1_layout {
+	u32  slot_a;
+	u32  slot_b;
+	u32  cfg_off;
+	u32  cfg_size;
+	u32  env_size;
+	bool probed;
+	bool verified;
+	bool tail_slot;
+};
+const struct zx_mtd1_layout *zx_mtd1_layout(void);
+static inline bool zx_mtd1_layout_verified(void)  { return zx_mtd1_layout()->verified; }
+static inline bool zx_mtd1_tail_slot_active(void) { return zx_mtd1_layout()->tail_slot; }
+#define UBOOT_SLOT_A_OFF         (zx_mtd1_layout()->slot_a)
+#define UBOOT_SLOT_B_OFF         (zx_mtd1_layout()->slot_b)
 #define UBOOT_SLOT_SIZE          0x00040000U
 #define UBOOT_STOCK_ENV_OFF      0x00180000U
-#define UBOOT_STOCK_ENV_SIZE     zx_mtd1_stock_env_size()
-#define ZWRT_CFG_POOL_OFF        zx_mtd1_cfg_pool_off()
-#define ZWRT_CFG_POOL_SIZE       zx_mtd1_cfg_pool_size()
+#define UBOOT_STOCK_ENV_SIZE     (zx_mtd1_layout()->env_size)
+#define ZWRT_CFG_POOL_OFF        (zx_mtd1_layout()->cfg_off)
+#define ZWRT_CFG_POOL_SIZE       (zx_mtd1_layout()->cfg_size)
 #elif BOARD_NAND_PAGE_SIZE == 4096U
 /* 3 MiB u-boot partition on 4 KiB-page / 256 KiB-PEB SPI-NAND (e.g. G100):
  * PEB 7 (0x1c0000) Slot A, PEB 8 (0x200000) Slot B, PEB 10 (0x280000) 256K stock Env,
@@ -107,6 +114,9 @@ bool zx_mtd1_layout_verified(void);
 #define ZWRT_CFG_POOL_OFF        0x002a0000U
 #define ZWRT_CFG_POOL_SIZE       0x00060000U
 #endif
+#if BOARD_MTD1_SIZE != 0x00200000U
+static inline bool zx_mtd1_tail_slot_active(void) { return false; }
+#endif
 #define UBOOT_SLOT_A_PAGE        (UBOOT_SLOT_A_OFF / SPINAND_PAGE_SIZE)
 #define UBOOT_SLOT_B_PAGE        (UBOOT_SLOT_B_OFF / SPINAND_PAGE_SIZE)
 #define UBOOT_SLOT_PAGES         (UBOOT_SLOT_SIZE / SPINAND_PAGE_SIZE)
@@ -121,15 +131,17 @@ bool zx_mtd1_layout_verified(void);
 /*
  * Zero-wear warm-reboot cookie:
  *   - ZX279132: 0x9fffff80 (inside secmon@9ef80000, SOBS v1.0 / Syzygy compatible)
- *   - ZX279133: 0x8f9fff80 (avoids 133 NPU bmu_reserved@9f100000..a0000000 and
- *     stays below 256M/512M/1G DDR top; dynamically protected via /reserved-memory no-map)
+ *   - ZX279133: 0x8fafff80 (page 0x8faff000..0x8fb00000: strictly above the 2 MiB
+ *     BTTL SEC ipsec_reserved@8f800000..8fa00000 ring, avoids NPU reserved pools
+ *     and stays below 256M/512M/1G DDR top; dynamically protected via /reserved-memory)
  */
 #if BOARD_IS_ZX279132
 #define ZWRT_WARM_COOKIE_ADDR      (BOARD_DRAM_TOP - 0x80UL)
 #else
-#define ZWRT_WARM_COOKIE_ADDR      0x8f9fff80UL
+#define ZWRT_WARM_COOKIE_ADDR      0x8fafff80UL
+#define ZWRT_WARM_COOKIE_NODE      "zwrt-warm-cookie@8faff000"
 #endif
-#define ZWRT_WARM_COOKIE_ALT_ADDR  0x8f9fff80UL
+#define ZWRT_WARM_COOKIE_ALT_ADDR  0x8fafff80UL
 #define ZWRT_WARM_COOKIE_MAGIC     0x53595a48U /* "SYZH" */
 #define ZWRT_WARM_COOKIE_INV       0xaca6a5b7U /* ~ZWRT_WARM_COOKIE_MAGIC */
 
