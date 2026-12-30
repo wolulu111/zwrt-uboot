@@ -322,7 +322,7 @@ def run_tests(uimg_paths: list):
 
             # 5d. C installer PROBE-RO notice & action-gating E2E
             f_probe_uimg = os.path.join(td, "g7615-zx279132-probe-ro.uimg")
-            open(f_probe_uimg, "wb").write(dummy)
+            open(f_probe_uimg, "wb").write(uimg)
             inst_probe = os.path.join(td, "inst-g7615-probe")
             subprocess.run([builder, "--host", "--board", "g7615_probe", "--soc", "zx279132",
                             f_probe_uimg, inst_probe], check=True, stdout=subprocess.DEVNULL)
