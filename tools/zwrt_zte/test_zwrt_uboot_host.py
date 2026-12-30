@@ -344,9 +344,11 @@ def run_tests(uimg_paths: list):
             print("  [PASS] C installer PROBE-RO banner & action-gating E2E tests")
 
             # 5e. C installer SR1010 1 MiB mtd0 (1m-sr1010) E2E tests
+            f_sr_uimg = os.path.join(td, "sr1010.uimg")
+            open(f_sr_uimg, "wb").write(uimg)
             inst_sr = os.path.join(td, "inst-sr1010")
             subprocess.run([builder, "--host", "--board", "sr1010", "--soc", "zx279133",
-                            "--compat", "zte,sr1010", f_uimg, inst_sr],
+                            "--compat", "zte,sr1010", f_sr_uimg, inst_sr],
                            check=True, stdout=subprocess.DEVNULL)
             stock1_sr = bytearray(b"\xff" * 0x100000)
             stock1_sr[0x00:0x04] = bytes.fromhex("fe0100ea")
@@ -369,7 +371,7 @@ def run_tests(uimg_paths: list):
                            check=True, stdout=subprocess.DEVNULL)
             sr_d1 = open(f_sr_out1, "rb").read()
             assert sr_d1[:0x40000] == bytes(stock1_sr[:0x40000])
-            assert sr_d1[0x40000:0x40000 + len(dummy)] == dummy
+            assert sr_d1[0x40000:0x40000 + len(uimg)] == uimg
             assert all(b == 0xff for b in sr_d1[0xa0000:])
             sr_kvs = dict(item.decode().split("=", 1) for item in sr_d1[0x80004:0xa0000].split(b"\x00") if item and b"=" in item)
             assert sr_kvs["bootcmd"] == sr_bc + " run ub_boot; setenv bootargs ${bootargs} ;"
