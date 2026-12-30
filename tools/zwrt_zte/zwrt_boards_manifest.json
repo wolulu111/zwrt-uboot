@@ -6843,29 +6843,24 @@
       "def_kern_off": 13631488,
       "def_kern_size": 12582912,
       "def_ubi_off": 27262976,
-      "def_ubi_size": 109051904,
+      "def_ubi_size": 240123904,
       "bootmeta_off": 2752512,
       "has_dedicated_bootmeta": 0,
       "layout_name": "zwrt-g7615-dts",
       "user_parts": [
         {
           "name": "kernel",
+          "dts_label": "kernel",
           "offset": 13631488,
           "size": 12582912,
           "dts_read_only": false,
           "is_ubi": false
         },
         {
-          "name": "rootfs",
+          "name": "ubi",
+          "dts_label": "ubi",
           "offset": 27262976,
-          "size": 109051904,
-          "dts_read_only": false,
-          "is_ubi": true
-        },
-        {
-          "name": "rootfs_data",
-          "offset": 136314880,
-          "size": 131072000,
+          "size": 240123904,
           "dts_read_only": false,
           "is_ubi": true
         }

@@ -576,6 +576,28 @@ def parse_one_board(dts_path: str, include_dirs: list, colliding_models: set, ov
     has_unmapped_tail_bbt = (fence_end < flash_total_est) and (len(tail_ro_parts) == 0)
     has_dts_tail_bbt = int(ovr.get("has_dts_tail_bbt", 1 if (has_explicit_bbt or has_unmapped_tail_bbt) else 0))
 
+    if slug == "g7615":
+        # Unify ZWRT U-Boot default layout for G7615 to 2-partition kernel(12M) + ubi(229M)
+        # [0x00d00000..0x01900000) + [0x01a00000..fence_end) without touching Linux A/B DTS.
+        user_parts = [
+            {
+                "name": "kernel",
+                "dts_label": "kernel",
+                "offset": 0x00d00000,
+                "size": 0x00c00000,
+                "dts_read_only": False,
+                "is_ubi": False,
+            },
+            {
+                "name": "ubi",
+                "dts_label": "ubi",
+                "offset": 0x01a00000,
+                "size": fence_end - 0x01a00000,
+                "dts_read_only": False,
+                "is_ubi": True,
+            },
+        ]
+
     kern_part = next((p for p in user_parts if p["name"] == "kernel"), user_parts[0])
     ubi_cands = [p for p in user_parts if p["name"] in ("ubi", "rootfs") or p["name"] in CONCAT_UBI_LABELS]
     ubi_part = ubi_cands[-1] if ubi_cands else user_parts[-1]
@@ -844,6 +866,11 @@ def emit_defconfig(b: dict, force_probe: bool = False) -> str:
         if b.get("has_ext_lan1", 1)
         else "# CONFIG_ZTE_ZX27913X_LAN1_2G5 is not set"
     )
+    spifc_line = (
+        "\n# CONFIG_ZTE_ZX27913X_SPIFC_NAND is not set"
+        if (not is_probe and b["slug"] in ("fxm6000", "dcmg150"))
+        else ""
+    )
     probe_lines = (
         "CONFIG_ZWRT_PROBE_EDITION=y\nCONFIG_ZWRT_WEB_RECOVERY=y"
         if is_probe
@@ -881,7 +908,7 @@ CONFIG_ZTE_ZX27913X_SERIAL=y
 CONFIG_NET=y
 CONFIG_DM_ETH=y
 CONFIG_ZTE_ZX27913X_ETH=y
-{lan1_line}
+{lan1_line}{spifc_line}
 {probe_lines}
 CONFIG_CC_OPTIMIZE_FOR_SIZE=y
 CONFIG_LTO=y
@@ -1016,6 +1043,23 @@ config ZWRT_PROBE_EDITION
 config ZWRT_WEB_RECOVERY
 \tbool "Compile pure-RAM Web/Telnet/DNS/UDP:37541 recovery suite (`httpd`)"
 \tdefault y
+
+config ZTE_ZX27913X_DENALI_NAND
+\tbool "Compile Denali parallel NAND fallback driver (ZX279133/ZX279131)"
+\tdefault y if !ZWRT_BOARD_SR1010
+\thelp
+\t  Enables runtime Denali parallel-NAND controller support for ZX279133
+\t  and ZX279131 boards. Disable on pure SPI-NAND targets with tight
+\t  256 KiB single-slot budgets (such as ZXSLC SR1010).
+
+config ZTE_ZX27913X_SPIFC_NAND
+\tbool "Compile SPIFC SPI-NAND controller driver"
+\tdefault y if (!ZWRT_BOARD_FXM6000 && !ZWRT_BOARD_DCMG150) || ZWRT_PROBE_EDITION
+\thelp
+\t  Enables runtime SPIFC SPI-NAND controller support and the SPI-NAND
+\t  chip ID table. Disabled by default on pure Denali parallel-NAND
+\t  256 KiB tight-budget production targets (CMCC FXM6000, CMDC DCMG150)
+\t  while remaining enabled on all SPI-NAND, dual-NAND, and PROBE-RO builds.
 
 config ZTE_ZX27913X_LAN1_2G5
 \tbool "Enable lan1 2.5G RJ45 port in U-Boot recovery (ZX279201 10GBASE-R or Direct-SoC XMAC0/XMAC1)"

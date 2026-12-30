@@ -60,7 +60,7 @@
 #define BOARD_DEF_KERN_OFF        0x00d00000U
 #define BOARD_DEF_KERN_SIZE       0x00c00000U
 #define BOARD_DEF_UBI_OFF         0x01a00000U
-#define BOARD_DEF_UBI_SIZE        0x06800000U
+#define BOARD_DEF_UBI_SIZE        0x0e500000U
 #define BOARD_BOOTMETA_OFF        0x002a0000U
 #define BOARD_HAS_DEDICATED_BOOTMETA 0
 #define BOARD_PAD_CFG_COUNT       0U
@@ -72,8 +72,8 @@
 #define BOARD_GPIO_LED_ITEMS      { "power", 50U, 1U, 1U, 0 }, { "pon", 29U, 1U, 0U, 1 }, { "los", 30U, 1U, 0U, 2 }, { "net", 23U, 1U, 0U, 3 }, { "lan1", 37U, 1U, 0U, 9 }, { "lan2", 69U, 1U, 0U, 10 }, { "lan3", 70U, 1U, 0U, 11 }, { "lan4", 71U, 1U, 0U, 12 }, { "usb", 65U, 1U, 0U, 6 }, { "wlan", 47U, 1U, 0U, 4 }, { "wps", 38U, 1U, 0U, 5 }, { "phone", 13U, 1U, 0U, 7 }
 #define BOARD_KEY_COUNT           3U
 #define BOARD_KEY_ITEMS           { "reset", 26U, 1U }, { "wps", 20U, 1U }, { "wlan", 1U, 1U }
-#define BOARD_USER_PART_COUNT     3U
-#define BOARD_USER_PART_ITEMS     { "kernel", 0x00d00000U, 0x00c00000U, 0U }, { "rootfs", 0x01a00000U, 0x06800000U, 1U }, { "rootfs_data", 0x08200000U, 0x07d00000U, 1U }
+#define BOARD_USER_PART_COUNT     2U
+#define BOARD_USER_PART_ITEMS     { "kernel", 0x00d00000U, 0x00c00000U, 0U }, { "ubi", 0x01a00000U, 0x0e500000U, 1U }
 #define BOARD_RO_PART_COUNT       6U
 #define BOARD_RO_PART_ITEMS       { "u-boot", 0x00000000U, 0x00300000U, 0U }, { "others", 0x00300000U, 0x00200000U, 0U }, { "parameter tags", 0x00500000U, 0x00200000U, 0U }, { "wlan", 0x00700000U, 0x00200000U, 0U }, { "wlan_ext", 0x00900000U, 0x00400000U, 0U }, { "bbt_reserved", 0x0ff00000U, 0x00100000U, 0U }
 

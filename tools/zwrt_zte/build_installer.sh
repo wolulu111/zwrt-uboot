@@ -81,6 +81,8 @@ if not soc and os.path.isfile(prof_p):
     m = re.search(r"#define\s+BOARD_IS_ZX279132\s+(\d+)", txt)
     if m:
         soc = "zx279132" if int(m.group(1)) else "zx279133"
+if not compat and base == "sr1010":
+    compat = "zte,zx279133-sr1010;zte,zx279133-sr1010-max;zte,sr1010;zte,sr1010-max"
 if not soc:
     soc = "zx279132" if "132" in board else "zx279133"
 print(f"{soc}|{compat}")

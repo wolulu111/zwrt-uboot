@@ -87,12 +87,22 @@ static const u32 g_zx201_serdes_2500basex[49] = {
 static const u32 g_soc_serdes_2500basex[49] = {
 	0xe0000004U, 0x4fa8c0a2U, 0x013e8604U, 0x1f51c8f3U,
 	0x00000044U, 0x00194000U, 0x0b080000U, 0x00238220U,
-	0x80000100U, 0x00050000U, 0x0c633830U, 0x00000000U,
+	0x80000100U, 0x00050000U, 0x0c633830U,
+#if BOARD_USES_PON_SERDES
+	0x00000007U,
+#else
+	0x00000000U,
+#endif
 	0x00000020U, 0x00002000U, 0x00000000U, 0x00ff0000U,
 	0x05a85100U, 0x00000000U, 0x04005b6aU, 0x60002220U,
 	0x34000003U, 0x00000408U, 0x00000080U, 0x00000000U,
 	0x200574a8U, 0x00649052U, 0x01000000U, 0x40007700U,
-	0xa9004000U, 0x01108002U, 0x000000daU, 0x800000c8U,
+	0xa9004000U, 0x01108002U, 0x000000daU,
+#if BOARD_USES_PON_SERDES
+	0xf20000c8U,
+#else
+	0x800000c8U,
+#endif
 	0x10371037U, 0x01000200U, 0x00020001U, 0x10000000U,
 	0x0000001cU, 0x802dc000U, 0x000000ffU, 0x55555500U,
 	0x55555555U, 0x00555555U, 0x30000818U, 0x40002000U,
@@ -102,7 +112,13 @@ static const u32 g_soc_serdes_2500basex[49] = {
 
 static const u32 g_soc_serdes_sgmii[49] = {
 	0xe0000004U, 0x4fa840a3U, 0x013e860fU, 0x0210c073U,
-	0x00000048U, 0x00000000U, 0x0b016100U, 0x00238620U,
+	0x00000048U, 0x00000000U,
+#if BOARD_USES_PON_SERDES
+	0x00ff8000U,
+#else
+	0x0b016100U,
+#endif
+	0x00238620U,
 	0x80000000U, 0x00050000U, 0x0c633830U, 0x00000007U,
 	0x00000020U, 0x00002000U, 0x00000000U, 0x00ff0000U,
 	0xc5a85100U, 0x00000000U, 0x01045b2aU, 0x66002200U,
@@ -784,6 +800,12 @@ static void zx_soc_uni_serdes_disable(void)
 	       (void __iomem *)(ZX_UNI_SERDES_BASE + 0x400UL));
 	writel(readl((void __iomem *)(ZX_UNI_SERDES_BASE + lane_off)) & ~BIT(12),
 	       (void __iomem *)(ZX_UNI_SERDES_BASE + lane_off));
+#elif BOARD_USES_PON_SERDES
+	if (readl((void __iomem *)(ZX_TOPCRM_BASE + 0x44UL)) & BIT(0))
+		writel(readl((void __iomem *)(ZX_PON_SERDES_BASE + 0x54UL)) & ~1U,
+		       (void __iomem *)(ZX_PON_SERDES_BASE + 0x54UL));
+	writel(readl((void __iomem *)ZX_UNI_SERDES_RST_REG) & ~0x03U,
+	       (void __iomem *)ZX_UNI_SERDES_RST_REG);
 #else
 	writel(readl((void __iomem *)(ZX_UNI_SERDES_BASE + 0x54UL)) & ~1U,
 	       (void __iomem *)(ZX_UNI_SERDES_BASE + 0x54UL));
@@ -835,6 +857,60 @@ static int zx_soc_uni_serdes_power_on(int serdes_mode)
 		if ((readl((void __iomem *)(ZX_UNI_SERDES_BASE + lane_off + 0x6cUL)) & 0x5U) == 0x5U)
 			break;
 		udelay(1000);
+	}
+	return 0;
+#elif BOARD_USES_PON_SERDES
+	const u32 *tbl = (serdes_mode == 1) ? g_soc_serdes_2500basex : g_soc_serdes_sgmii;
+	u32 val, st;
+	int i, t;
+
+	/* Enable PON SerDes PCLK gate (TOPCRM+0x44 BIT(0)) and switch PON PLL to ETH mode */
+	writel(readl((void __iomem *)(ZX_TOPCRM_BASE + 0x44UL)) | BIT(0),
+	       (void __iomem *)(ZX_TOPCRM_BASE + 0x44UL));
+	writel(readl((void __iomem *)(ZX_TOPCRM_BASE + 0x10UL)) & ~(3U << 4),
+	       (void __iomem *)(ZX_TOPCRM_BASE + 0x10UL));
+	writel(readl((void __iomem *)(ZX_TOPCRM_BASE + 0xc4UL)) | BIT(28),
+	       (void __iomem *)(ZX_TOPCRM_BASE + 0xc4UL));
+	val = readl((void __iomem *)(ZX_TOPCRM_BASE + 0xc0UL));
+	writel((val & BIT(30)) | 0x20106454U, (void __iomem *)(ZX_TOPCRM_BASE + 0xc0UL));
+	writel(0x04000000U, (void __iomem *)(ZX_TOPCRM_BASE + 0xc4UL));
+	writel((readl((void __iomem *)(ZX_TOPCRM_BASE + 0x0cUL)) & ~(3U << 8)) | BIT(9),
+	       (void __iomem *)(ZX_TOPCRM_BASE + 0x0cUL));
+
+	/* Reset PON SerDes + APB (LOCAL_RESET bits 0,1 in 0x10e10070) */
+	writel(readl((void __iomem *)ZX_UNI_SERDES_RST_REG) & ~0x03U,
+	       (void __iomem *)ZX_UNI_SERDES_RST_REG);
+	udelay(10000);
+	writel(readl((void __iomem *)ZX_UNI_SERDES_RST_REG) | 0x03U,
+	       (void __iomem *)ZX_UNI_SERDES_RST_REG);
+	udelay(10000);
+
+	for (i = 0; i < 49; i++)
+		writel(tbl[i], (void __iomem *)(ZX_PON_SERDES_BASE + (ulong)i * 4UL));
+
+	writel((readl((void __iomem *)(ZX_PON_SERDES_BASE + 0x90UL)) & ~(3U << 13)) | BIT(14),
+	       (void __iomem *)(ZX_PON_SERDES_BASE + 0x90UL));
+	writel(readl((void __iomem *)(ZX_PON_SERDES_BASE + 0x40UL)) | BIT(15),
+	       (void __iomem *)(ZX_PON_SERDES_BASE + 0x40UL));
+	writel(readl((void __iomem *)(ZX_PON_SERDES_BASE + 0x54UL)) | BIT(0),
+	       (void __iomem *)(ZX_PON_SERDES_BASE + 0x54UL));
+
+	/* Match Linux phy-zx279133-pon-serdes.c: 0xd0 BIT(0) commonly stays 0
+	 * in 2.5GBASE-X ETH mode (e.g. 0x21000782) — poll briefly as non-fatal.
+	 */
+	for (t = 50; t > 0; t--) {
+		if (readl((void __iomem *)(ZX_PON_SERDES_BASE + 0xd0UL)) & BIT(0))
+			break;
+		udelay(1000);
+	}
+
+	st = readl((void __iomem *)(ZX_PON_SERDES_BASE + 0xe4UL));
+	if (!(st & BIT(0))) {
+		for (t = 200; t > 0; t--) {
+			if (readl((void __iomem *)(ZX_PON_SERDES_BASE + 0xe4UL)) & BIT(1))
+				break;
+			udelay(1000);
+		}
 	}
 	return 0;
 #else
@@ -905,6 +981,18 @@ static void zx_soc_route_xmac_to_xpcs(void)
 	       (void __iomem *)(ZX_TOPCRM_BASE + 0x48));
 	writel(1U, (void __iomem *)ZX_PON_ROUTE_REG);
 #else
+#if BOARD_USES_PON_SERDES
+	/* Route PON SerDes to XMAC1/XPCS1 (Linux zx279133-np.c zx279133_route_set(true)) */
+	writel(readl((void __iomem *)(ZX_TOPCRM_BASE + 0x44)) | 0x311U,
+	       (void __iomem *)(ZX_TOPCRM_BASE + 0x44));
+	writel(readl((void __iomem *)(ZX_TOPCRM_BASE + 0x48)) | 0x1fd7U,
+	       (void __iomem *)(ZX_TOPCRM_BASE + 0x48));
+	writel(readl((void __iomem *)(ZX_NPPT_BASE + 0x019cUL)) | 1U,
+	       (void __iomem *)(ZX_NPPT_BASE + 0x019cUL));
+	writel(0U, (void __iomem *)ZX_PON_ROUTE_REG);
+	writel(readl((void __iomem *)(ZX_NPPT_BASE + 0x2438UL)) & ~4U,
+	       (void __iomem *)(ZX_NPPT_BASE + 0x2438UL));
+#else
 	writel((readl((void __iomem *)(ZX_TOPCRM_BASE + 0x0c)) & ~0x07000000U) | 0x06000000U,
 	       (void __iomem *)(ZX_TOPCRM_BASE + 0x0c));
 	writel(readl((void __iomem *)(ZX_TOPCRM_BASE + 0x44)) | 0x311U,
@@ -917,6 +1005,7 @@ static void zx_soc_route_xmac_to_xpcs(void)
 	writel(1U, (void __iomem *)ZX_PON_ROUTE_REG);
 	writel(readl((void __iomem *)(ZX_NPPT_BASE + 0x2438UL)) | 4U,
 	       (void __iomem *)(ZX_NPPT_BASE + 0x2438UL));
+#endif
 #endif
 }
 

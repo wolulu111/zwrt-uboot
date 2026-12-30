@@ -3,3 +3,6 @@
 
 config ZWRT_BOARD_T60G
 	bool "Ruijie T60G (ZX279131, zx279131-ruijie-t60g.dts)"
+
+config ZWRT_BOARD_SR1010
+	bool "ZTE ZXSLC SR1010 / SR1010-Max (ZX279133, zx279133-sr1010.dts)"

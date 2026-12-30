@@ -1114,6 +1114,43 @@ static void inspect_uploaded_image(const char *fname, const u8 *buf, u32 len)
 		g_up.root_len = len;
 		g_up.root_is_hsqs = true;
 		g_up.valid = true;
+#if BOARD_SR1010_AES_FIT
+	} else if (len > 0x214U + BOARD_STAGE2_SKIP_BYTES + 0x40U &&
+		   !memcmp(buf, "\x99\x99\x99\x99\x44\x44\x44\x44\x55\x55\x55\x55\xaa\xaa\xaa\xaa", 16)) {
+		u32 hdr_ofs = le32_to_cpup((const __le32 *)(buf + 0x10U));
+		u32 vh_pos = 0x14U + hdr_ofs;
+		u32 body_pos = 0x214U + hdr_ofs;
+		bool ok = false;
+		u32 fw_sz = 0, k_sz = 0, fs_sz = 0;
+
+		if (hdr_ofs <= 0x10000U && body_pos + BOARD_STAGE2_SKIP_BYTES + 0x40U <= len) {
+			const u8 *vh = buf + vh_pos;
+			const u8 *body = buf + body_pos;
+			u32 ub_crc = le32_to_cpup((const __le32 *)(vh + 0x98));
+			u32 h_crc  = le32_to_cpup((const __le32 *)(vh + 0xa4));
+			u32 h_crc2 = le32_to_cpup((const __le32 *)(vh + 0x1fc));
+			u32 s2_insn = le32_to_cpup((const __le32 *)body);
+
+			fw_sz = le32_to_cpup((const __le32 *)(vh + 0x30));
+			k_sz  = le32_to_cpup((const __le32 *)(vh + 0x34));
+			fs_sz = le32_to_cpup((const __le32 *)(vh + 0x40));
+			ok = !memcmp(vh + 0xf4, "\x33\x33\x33\x33\x66\x66\x66\x66\x99\x99\x99\x99\xcc\xcc\xcc\xcc", 16) &&
+			     crc32(0, vh, 0xa4) == h_crc && crc32(0, vh, 0x1fc) == h_crc2 &&
+			     fw_sz >= BOARD_STAGE2_SKIP_BYTES + 0x40U && fw_sz <= len - body_pos &&
+			     crc32(0, body, BOARD_STAGE2_SKIP_BYTES) == ub_crc &&
+			     (s2_insn >> 26) == 0x05U;
+		}
+		strcpy(g_up.format, ok ? "SR1010-MKFW" : "RAW");
+		if (ok) {
+			snprintf(g_up.desc, sizeof(g_up.desc), "SR1010 firmware pkg (k=%uK fs=%uK, S2 verified)",
+				 k_sz >> 10, fs_sz >> 10);
+			g_up.kern_off = body_pos;
+			g_up.kern_len = fw_sz;
+			g_up.valid = true;
+		} else {
+			snprintf(g_up.desc, sizeof(g_up.desc), "Invalid SR1010 pkg CRC/Stage-2 (%u KiB)", len >> 10);
+		}
+#endif
 	} else if (be32_to_cpup((const __be32 *)buf) == 0xd00dfeedU ||
 		   le32_to_cpup((const __le32 *)buf) == 0x99999999U) {
 		strcpy(g_up.format, "FIT");
@@ -1138,7 +1175,6 @@ static noinline __section(".text.early_hook") const char *jb(bool v)
 
 static noinline void finalize_upload_slot(struct tcp_slot *s)
 {
-	static char __maybe_unused jbuf[768];
 	u8 *buf = (u8 *)ZWRT_UPLOAD_BUF_ADDR;
 	u32 len = s->body_rcvd;
 
@@ -1521,21 +1557,61 @@ static noinline int flash_job_start_combo(bool reset_overlay)
 
 	return flash_job_prevalidate_and_start();
 }
-#endif
 
-int zwrt_httpd_flash_uploaded(bool reset_overlay)
+#if BOARD_SR1010_AES_FIT
+static noinline int sr1010_flash_mkfw_slot1(void)
 {
-#if IS_ENABLED(CONFIG_ZWRT_PROBE_EDITION)
-	(void)reset_overlay;
-	return -EROFS;
-#else
-	int ret = flash_job_start_combo(reset_overlay);
+	const u8 *buf = (const u8 *)ZWRT_UPLOAD_BUF_ADDR;
+	u32 hdr_ofs = le32_to_cpup((const __le32 *)(buf + 0x10U));
+	const u8 *vh_src = buf + 0x14U + hdr_ofs;
+	const u8 *body = buf + 0x214U + hdr_ofs;
+	u8 vh[0x200];
+	u32 fw_sz = le32_to_cpup((const __le32 *)(vh_src + 0x30));
+	u32 fs_sz = le32_to_cpup((const __le32 *)(vh_src + 0x40));
+	u32 slot_off = BOARD_STAGE2_SLOT1_OFF;
+	u32 slot_lim = fs_sz ? 0x02900000U : 0x01000000U;
+	u32 bs = SPINAND_BLK_SIZE, ps = SPINAND_PAGE_SIZE;
+	u32 cur_blk = slot_off / bs, end_blk = (slot_off + slot_lim) / bs;
+	u32 done = 0, p;
+	u8 pg[SPINAND_PAGE_SIZE] __attribute__((aligned(8)));
+	int ret = 0;
 
-	if (ret)
-		return ret;
-	return flash_job_run_sync();
-#endif
+	if (fw_sz + bs > slot_lim)
+		return -ENOSPC;
+	memcpy(vh, vh_src, sizeof(vh));
+	zx_spifc_set_stage2_unlock(true);
+	while (done < fw_sz) {
+		if (cur_blk >= end_blk) { ret = -ENOSPC; goto out; }
+		if (zx_spifc_block_is_bad(cur_blk)) { cur_blk++; continue; }
+		ret = zx_spifc_erase_block_raw(cur_blk);
+		if (ret) goto out;
+		for (p = 0; p < SPINAND_PAGES_PER_BLK && done < fw_sz; p++) {
+			u32 chunk = min_t(u32, ps, fw_sz - done);
+			memset(pg, 0xff, sizeof(pg));
+			memcpy(pg, body + done, chunk);
+			ret = zx_spifc_write_page_raw(cur_blk * SPINAND_PAGES_PER_BLK + p, pg);
+			if (ret) goto out;
+			done += chunk;
+		}
+		cur_blk++;
+		zx_wdt_pet_all();
+	}
+	/* Write 512-byte version header to the next good erase block right after body */
+	while (cur_blk < end_blk && zx_spifc_block_is_bad(cur_blk))
+		cur_blk++;
+	if (cur_blk >= end_blk) { ret = -ENOSPC; goto out; }
+	ret = zx_spifc_erase_block_raw(cur_blk);
+	if (!ret) {
+		memset(pg, 0xff, sizeof(pg));
+		memcpy(pg, vh, sizeof(vh));
+		ret = zx_spifc_write_page_raw(cur_blk * SPINAND_PAGES_PER_BLK, pg);
+	}
+out:
+	zx_spifc_set_stage2_unlock(false);
+	return ret;
 }
+#endif
+#endif
 
 static const struct zwrt_part_desc g_board_ro_parts[] = {
 	BOARD_RO_PART_ITEMS
@@ -1544,7 +1620,7 @@ static const struct zwrt_part_desc g_board_ro_parts[] = {
 static noinline bool resolve_named_or_locked_part(const char *target, u32 *off_out, u32 *sz_out, bool *writable_out)
 {
 	u32 sa = UBOOT_SLOT_A_OFF, sb = UBOOT_SLOT_B_OFF;
-#if ZWRT_USE_MTD1_CFG_POOL
+#if ZWRT_USE_MTD1_CFG_POOL && BOARD_MTD1_SIZE != 0x00100000U
 	u32 co = ZWRT_CFG_POOL_OFF, cs = ZWRT_CFG_POOL_SIZE;
 #endif
 	const struct {
@@ -1559,8 +1635,10 @@ static noinline bool resolve_named_or_locked_part(const char *target, u32 *off_o
 		{ "full-256m",       0x00000000U, ZWRT_FLASH_TOTAL },
 		{ "uboot-slots",     sa, (sb + UBOOT_SLOT_SIZE) - sa },
 #if ZWRT_USE_MTD1_CFG_POOL
+#if BOARD_MTD1_SIZE != 0x00100000U
 		{ "syzygy-cfg",      co, cs },
 		{ "uboot-zwrt-meta", co, cs },
+#endif
 #else
 		{ "uboot-zwrt-meta", ZWRT_BOOTMETA_OFF, ZWRT_BOOTMETA_SIZE },
 		{ "uboot-g76m-meta", ZWRT_BOOTMETA_OFF, ZWRT_BOOTMETA_SIZE },
@@ -1904,10 +1982,13 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 			 "\"force_httpd\":%u,\"last_err\":\"%s\","
 			 "\"slot_a\":{\"valid\":%s,\"kind\":\"%s\",\"desc\":\"kernel @ 0x%08x\",\"size\":%u}},"
 			 "\"flash\":{\"model\":\"%s\",\"id\":\"%02x:%02x:%02x\",\"size_mib\":%u,"
+			 "\"total_bytes\":%u,\"blk_size\":%u,\"page_size\":%u,"
 			 "\"planes\":%u,\"oob\":%u,\"timing\":\"0x%08x\","
+			 "\"env_off\":\"0x%06x\",\"env_size\":%u,\"slot_a\":\"0x%06x\",\"single_slot\":%s,"
+			 "\"sr1010\":%s,\"ro_hole\":{\"start\":\"0x%08x\",\"end\":\"0x%08x\"},"
 			 "\"guard\":\"FENCED [" BOARD_FENCE_START_STR "..0x%08x) | 0.." BOARD_FENCE_MIB_STR "MiB LOCKED\"},"
 			 "\"last_upload\":{\"name\":\"%s\",\"size\":%u,\"addr\":\"0x%08lx\","
-			 "\"sha256\":\"%s\",\"kind\":\"%s\",\"bundle_valid\":%s,\"desc\":\"%s\"}}\n",
+			 "\"sha256\":\"%s\",\"kind\":\"%s\",\"bundle_valid\":%s,\"desc\":\"%s\"},\"leases\":[",
 			 jb(IS_ENABLED(CONFIG_ZWRT_PROBE_EDITION)),
 			 jb(g_flash_job.active),
 			 zwpt_active_layout_name(), zwbm_get_reason(),
@@ -1928,16 +2009,36 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 			 bm.seq, bm.try_count, bm.force_httpd, bm.last_err,
 			 jb(k_valid), k_valid ? k_kind : "EMPTY", k_off, fit_sz,
 			 fi->model ?: "SPI-NAND", fi->id[0], fi->id[1], fi->id[2],
-			 fi->size_mib, fi->planes, fi->oob_size, fi->spifc_timing,
+			 fi->size_mib, zx_spifc_flash_total(), SPINAND_BLK_SIZE, SPINAND_PAGE_SIZE,
+			 fi->planes, fi->oob_size, fi->spifc_timing,
+			 UBOOT_STOCK_ENV_OFF, UBOOT_STOCK_ENV_SIZE, UBOOT_SLOT_A_OFF,
+			 jb(UBOOT_SLOT_A_OFF == UBOOT_SLOT_B_OFF),
+			 jb(BOARD_SR1010_AES_FIT != 0),
+			 (u32)BOARD_RO_HOLE_START, (u32)BOARD_RO_HOLE_END,
 			 zx_spifc_fence_end(),
 			 g_up.name, g_up.size, ZWRT_UPLOAD_BUF_ADDR,
 			 g_up.sha256_hex, g_up.format, jb(g_up.valid), g_up.desc);
+		{
+			size_t pos = strlen(out);
+			int li, lcnt = 0;
+			for (li = 0; li < 8 && pos + 80 < sizeof(out); li++) {
+				if (!g_leases[li].used)
+					continue;
+				pos += snprintf(out + pos, sizeof(out) - pos,
+						"%s{\"mac\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"ip\":\"%u.%u.%u.%u\"}",
+						lcnt++ ? "," : "",
+						g_leases[li].mac[0], g_leases[li].mac[1], g_leases[li].mac[2],
+						g_leases[li].mac[3], g_leases[li].mac[4], g_leases[li].mac[5],
+						ipb[0], ipb[1], ipb[2], g_leases[li].host_octet);
+			}
+			snprintf(out + pos, sizeof(out) - pos, "]}\n");
+		}
 		http_queue_json(s, "200 OK", out);
 		return;
 	}
 
-	/* Centralized mutex: while async NAND flash job runs, block all other routes except pure-RAM /oplog */
-	if (g_flash_job.active && !route_is(is_get, path, "/oplog")) {
+	/* Centralized mutex: while async NAND flash job runs, block all other routes except pure-RAM /logs/poll */
+	if (g_flash_job.active && !route_is(is_get, path, "/logs/poll")) {
 		http_queue_json(s, "409 Conflict",
 				"{\"ok\":false,\"error\":\"flash_busy\",\"busy\":true}\n");
 		return;
@@ -2332,12 +2433,14 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 				"%s{\"name\":\"%s\",\"off\":\"0x%08x\",\"size\":%u,\"policy\":\"WRITABLE\"}",
 				emitted++ ? "," : "", pt.parts[i].name, pt.parts[i].offset, pt.parts[i].size);
 		}
+#if !ZWRT_USE_MTD1_CFG_POOL || BOARD_MTD1_SIZE != 0x00100000U
 		pos += snprintf(out + pos, sizeof(out) - pos,
 			",{\"name\":\"uboot-g76m-meta\",\"off\":\"0x%08x\",\"size\":%u,\"policy\":\"FENCED-META\"}",
 #if ZWRT_USE_MTD1_CFG_POOL
 			ZWRT_CFG_POOL_OFF, ZWRT_CFG_POOL_SIZE);
 #else
 			ZWRT_BOOTMETA_OFF, ZWRT_BOOTMETA_SIZE);
+#endif
 #endif
 		if (fi->has_tail_bbt && !has_dts_bbt_part) {
 			pos += snprintf(out + pos, sizeof(out) - pos,
@@ -2863,6 +2966,21 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 			http_json_err(s, 400, "UBOOT_UIMAGE_MISFLASH: use /uboot-update");
 			return;
 		}
+#if BOARD_SR1010_AES_FIT
+		if (!strcmp(g_up.format, "SR1010-MKFW")) {
+			ulong t0 = get_timer(0);
+			ret = sr1010_flash_mkfw_slot1();
+			if (ret) {
+				http_json_fail(s, 500, ret, "sr1010_mkfw_flash_failed");
+				return;
+			}
+			oplog_add("FLASH", "SR1010-MKFW slot1 (%u B, %lu ms)", g_up.kern_len, get_timer(t0));
+			http_json_okf(s, "{\"ok\":true,\"mode\":\"SR1010-MKFW\",\"desc\":\"%s\",\"reset_data\":false,"
+				      "\"kernel_written\":%u,\"rootfs_written\":0,\"total_ms\":%lu,\"sha256\":\"%s\"}\n",
+				      g_up.desc, g_up.kern_len, get_timer(t0), g_up.sha256_hex);
+			return;
+		}
+#endif
 		rst = req_flag1("reset_data");
 		is_async = req_flag1("async");
 		ret = flash_job_start_combo(rst);
@@ -2911,7 +3029,7 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 					http_json_err(s, 400, "UBOOT_UIMAGE_MISFLASH: use /uboot-update");
 					return;
 				}
-				if (!strcmp(g_up.format, "SYSUPGRADE-TAR")) {
+				if (!strcmp(g_up.format, "SYSUPGRADE-TAR") || !strcmp(g_up.format, "SR1010-MKFW")) {
 					http_json_err(s, 400, "use /flash-combo");
 					return;
 				}
@@ -3064,8 +3182,10 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 			zwpt_get_table(&pt, NULL);
 			if (!ret)
 				oplog_add("ZWPT", "applied preset '%s' (seq=%u)", pre, pt.seq);
-			http_json_statusf(s, ret ? "400 Bad Request" : "200 OK", "{\"ok\":%s,\"preset\":\"%s\",\"saved\":%s,\"ret\":%d,\"seq\":%u}\n",
-					  jb(!ret), pre, jb(!ret), ret, pt.seq);
+			http_json_statusf(s, ret == -EROFS ? "403 Forbidden" : (ret ? "400 Bad Request" : "200 OK"),
+					  "{\"ok\":%s,\"preset\":\"%s\",\"saved\":%s,\"ret\":%d,\"seq\":%u,\"error\":\"%s\"}\n",
+					  jb(!ret), pre, jb(!ret), ret, pt.seq,
+					  ret == -EROFS ? "FENCE_BLOCKED" : (ret ? "invalid_preset" : ""));
 			return;
 		}
 		if (req_param("spec", spec, sizeof(spec)) && spec[0]) {
@@ -3100,18 +3220,15 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 		return;
 	}
 
-	/* 21. POST /boot-ctrl & POST /phy-reset */
-	if (is_post && (!strcmp(path, "/boot-ctrl") || !strcmp(path, "/phy-reset"))) {
+	/* 21. POST /boot-ctrl */
+	if (route_is(is_post, path, "/boot-ctrl")) {
 		char act[24] = "";
 #if !IS_ENABLED(CONFIG_ZWRT_PROBE_EDITION)
 		struct zwbm_record bm;
 		int ret;
 #endif
 
-		if (!strcmp(path, "/phy-reset"))
-			strlcpy(act, "phy-reset", sizeof(act));
-		else
-			req_param("action", act, sizeof(act));
+		req_param("action", act, sizeof(act));
 		if (!strcmp(act, "phy-reset")) {
 			g_defer_phy_reset = true;
 			g_defer_phy_reset_ms = get_timer(0) + 200;

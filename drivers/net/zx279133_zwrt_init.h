@@ -2250,6 +2250,17 @@ static __maybe_unused void zx279133_route_set(struct zx279133_eth *eth, bool ena
 {
 	u32 value;
 
+#if BOARD_USES_PON_SERDES
+	(void)enabled;
+	value = readl(eth->base + ZX279133_ROUTE_CLK);
+	writel(value | ZX279133_ROUTE_CLK_EN,
+	       eth->base + ZX279133_ROUTE_CLK);
+	regmap_write(eth->pon_route, 0, 0);
+	value = readl(eth->base + ZX279133_ROUTE_CTRL);
+	writel(value & ~ZX279133_ROUTE_XMAC1,
+	       eth->base + ZX279133_ROUTE_CTRL);
+	return;
+#endif
 	if (true) {
 		/*
 		 * Direct multi-port mode (np_133.ko:ponserdes_to_xmac1_en_set(0) @ 0x1c4):
