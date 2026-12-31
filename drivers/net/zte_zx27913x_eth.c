@@ -750,30 +750,13 @@ static int zx_nppt_engine_init(struct zx_eth_priv *priv)
 	zeth.se_hash_mem = (void __iomem *)ZWRT_ETH_SE_HASH_BASE;
 	zeth.se_hash_size = (phys_addr_t)0x01000000UL;
 	zeth.zx201_tagging = use_zx201;
-#if BOARD_HAS_GE_PORT0
-	zeth.phys_ports[0].ndev = &dummy_ndev;
-	zeth.phys_ports[0].mac_index = 0U;
-	zeth.phys_ports[0].hw_port = 1U;
-	zeth.phys_ports[1].ndev = &dummy_ndev;
-	zeth.phys_ports[1].mac_index = 1U;
-	zeth.phys_ports[1].hw_port = 2U;
-	zeth.phys_ports[2].ndev = &dummy_ndev;
-	zeth.phys_ports[2].mac_index = 2U;
-	zeth.phys_ports[2].hw_port = 3U;
-	zeth.phys_ports[3].ndev = &dummy_ndev;
-	zeth.phys_ports[3].mac_index = 3U;
-	zeth.phys_ports[3].hw_port = 4U;
-#else
-	zeth.phys_ports[0].ndev = &dummy_ndev;
-	zeth.phys_ports[0].mac_index = 1U;
-	zeth.phys_ports[0].hw_port = 2U;
-	zeth.phys_ports[1].ndev = &dummy_ndev;
-	zeth.phys_ports[1].mac_index = 2U;
-	zeth.phys_ports[1].hw_port = 3U;
-	zeth.phys_ports[2].ndev = &dummy_ndev;
-	zeth.phys_ports[2].mac_index = 3U;
-	zeth.phys_ports[2].hw_port = 4U;
-#endif
+	for (i = 0; i < (BOARD_HAS_GE_PORT0 ? 4U : 3U); i++) {
+		u32 mac_idx = i + (BOARD_HAS_GE_PORT0 ? 0U : 1U);
+
+		zeth.phys_ports[i].ndev = &dummy_ndev;
+		zeth.phys_ports[i].mac_index = mac_idx;
+		zeth.phys_ports[i].hw_port = mac_idx + 1U;
+	}
 
 	zx_wdt_pet_all();
 	rc = zx279133_tm_prepare(&zeth);
@@ -962,16 +945,20 @@ static void zx_eth_sync_links(struct zx_eth_priv *priv, bool verbose)
 			writel(readl((void __iomem *)(ZX_NPPT_BASE + 0x2c0004UL)) | p_bit,
 			       (void __iomem *)(ZX_NPPT_BASE + 0x2c0004UL));
 
-			writel(0x3fffU, (void __iomem *)(smac_base + 0x04));
-			writel(0x80000001U, (void __iomem *)(smac_base + 0x08));
-			writel(0xffff0006U, (void __iomem *)(smac_base + 0x18));
-			writel(0x00011200U, (void __iomem *)(smac_base + 0xe0));
-			writel(readl((void __iomem *)(smac_base + 0xb00)) | 0x200U,
-			       (void __iomem *)(smac_base + 0xb00));
-			writel(readl((void __iomem *)(smac_base + 0xd00)) | 0x2U,
-			       (void __iomem *)(smac_base + 0xd00));
-			writel(readl((void __iomem *)(smac_base + 0xd30)) | 0x20U,
-			       (void __iomem *)(smac_base + 0xd30));
+			{
+				static const struct zx279133_reg_rmw smac_seq[] = {
+					{ 0x04, ~0U, 0x3fffU },
+					{ 0x08, ~0U, 0x80000001U },
+					{ 0x18, ~0U, 0xffff0006U },
+					{ 0xe0, ~0U, 0x00011200U },
+					{ 0xb00, 0x200U, 0x200U },
+					{ 0xd00, 0x2U, 0x2U },
+					{ 0xd30, 0x20U, 0x20U },
+				};
+
+				zx279133_rmw_seq((void __iomem *)smac_base,
+						 smac_seq, ARRAY_SIZE(smac_seq));
+			}
 
 			cfg = duplex ? 0x00fa2203U : 0x00fa0203U;
 			if (speed == 100)

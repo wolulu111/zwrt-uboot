@@ -286,6 +286,8 @@ def parse_one_board(dts_path: str, include_dirs: list, colliding_models: set, ov
     # Physical NAND Fixed Partitions (SPIFC or Denali; never virtual mtd-concat)
     spifc = soc["children"].get("spi@10d0f000")
     denali = soc["children"].get("nand-controller@1000000") or soc["children"].get("nand@1000000")
+    has_spifc = 1 if is_node_okay(spifc, False) else 0
+    has_denali = 1 if is_node_okay(denali, False) else 0
     parts_children = None
     if is_node_okay(spifc, False) and "flash@0" in spifc["children"] and "partitions" in spifc["children"]["flash@0"]["children"]:
         parts_children = spifc["children"]["flash@0"]["children"]["partitions"]["children"]
@@ -661,6 +663,8 @@ def parse_one_board(dts_path: str, include_dirs: list, colliding_models: set, ov
         "mtd1_size": mtd1_size,
         "stock_env_size": stock_env_size,
         "nand_page_size": nand_page_size,
+        "has_spifc": has_spifc,
+        "has_denali": has_denali,
         "ext_phy_mdio_bus": ext_phy_mdio_bus,
         "ext_phy_addr": ext_phy_addr,
         "has_ext_lan1": has_ext_lan1,
@@ -869,10 +873,18 @@ def emit_defconfig(b: dict, force_probe: bool = False) -> str:
         if b.get("has_ext_lan1", 1)
         else "# CONFIG_ZTE_ZX27913X_LAN1_2G5 is not set"
     )
-    spifc_line = (
-        "\n# CONFIG_ZTE_ZX27913X_SPIFC_NAND is not set"
-        if (not is_probe and b["slug"] in ("fxm6000", "dcmg150"))
-        else ""
+    has_denali = bool(
+        is_probe
+        or b.get("has_denali", b["slug"] in ("fxm6000", "dcmg150", "sg350h", "hx5_9salite"))
+    )
+    has_spifc = bool(
+        is_probe
+        or b.get("has_spifc", b["slug"] not in ("fxm6000", "dcmg150"))
+    )
+    nand_lines = (
+        ("CONFIG_ZTE_ZX27913X_DENALI_NAND=y" if has_denali else "# CONFIG_ZTE_ZX27913X_DENALI_NAND is not set")
+        + "\n"
+        + ("CONFIG_ZTE_ZX27913X_SPIFC_NAND=y" if has_spifc else "# CONFIG_ZTE_ZX27913X_SPIFC_NAND is not set")
     )
     probe_lines = (
         "CONFIG_ZWRT_PROBE_EDITION=y\nCONFIG_ZWRT_WEB_RECOVERY=y"
@@ -911,7 +923,8 @@ CONFIG_ZTE_ZX27913X_SERIAL=y
 CONFIG_NET=y
 CONFIG_DM_ETH=y
 CONFIG_ZTE_ZX27913X_ETH=y
-{lan1_line}{spifc_line}
+{lan1_line}
+{nand_lines}
 {probe_lines}
 CONFIG_CC_OPTIMIZE_FOR_SIZE=y
 CONFIG_LTO=y
@@ -930,7 +943,9 @@ CONFIG_LTO=y
 # CONFIG_POWER is not set
 # CONFIG_SYS_LONGHELP is not set
 # CONFIG_SYS_XTRACE is not set
+# CONFIG_CMDLINE_EDITING is not set
 # CONFIG_AUTO_COMPLETE is not set
+# CONFIG_CONSOLE_FLUSH_SUPPORT is not set
 # CONFIG_REGEX is not set
 # CONFIG_LZ4 is not set
 # CONFIG_FIT is not set
@@ -1000,7 +1015,7 @@ CONFIG_LOGLEVEL=0
 # CONFIG_CMD_MEMINFO is not set
 # CONFIG_CMD_PANIC is not set
 CONFIG_LOCALVERSION=""
-CONFIG_LOCALVERSION_AUTO=y
+# CONFIG_LOCALVERSION_AUTO is not set
 """
 
 

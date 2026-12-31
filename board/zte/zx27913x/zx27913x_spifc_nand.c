@@ -788,6 +788,36 @@ static bool spinand_probe_tail_bbt_oob(void)
 }
 #endif /* ZX_HAS_SPIFC_DRIVER */
 
+static noinline void zx_nand_finish_init(u32 die_cap_end, bool is_denali)
+{
+	u32 chip_total = zx_spifc_flash_total();
+	u32 bbt_cap = g_info.has_tail_bbt ? zx_spifc_bbt_guard_off() : chip_total;
+	u32 dts_cap = (BOARD_DTS_FENCE_END > 0x00100000U &&
+		       BOARD_DTS_FENCE_END <= chip_total) ?
+		      BOARD_DTS_FENCE_END : bbt_cap;
+	char detail[24];
+
+	g_info.fence_end   = min_t(u32, die_cap_end, min_t(u32, dts_cap, bbt_cap));
+	g_fence_max_page   = g_info.fence_end / SPINAND_PAGE_SIZE;
+	g_info.initialized = true;
+
+	if (is_denali)
+		snprintf(detail, sizeof(detail), "ecc=%u-bit", g_info.denali_ecc_bits);
+	else
+		snprintf(detail, sizeof(detail), "timing=0x%08x", g_info.spifc_timing);
+
+#if IS_ENABLED(CONFIG_ZWRT_PROBE_EDITION)
+	printf("%s-NAND (PROBE-RO 100%% WRITE-LOCKED [0x%08x..0x%08x), tail_bbt=%s): %s (%02x:%02x:%02x, %u MiB, %s)\n",
+	       is_denali ? "Denali" : "SPI", 0U, 0U,
+#else
+	printf("%s-NAND (FENCED [0x%08x..0x%08x), tail_bbt=%s): %s (%02x:%02x:%02x, %u MiB, %s)\n",
+	       is_denali ? "Denali" : "SPI", ZWRT_FENCE_START, g_info.fence_end,
+#endif
+	       g_info.has_tail_bbt ? "yes-locked" : "none-ram-bbt",
+	       g_info.model, g_info.id[0], g_info.id[1], g_info.id[2],
+	       g_info.size_mib, detail);
+}
+
 int zx_spifc_init(void)
 {
 #if ZX_HAS_SPIFC_DRIVER
@@ -820,7 +850,7 @@ int zx_spifc_init(void)
 		g_info.boot_ctrl = bc;
 		if ((bc & 0x3U) == 1U || BOARD_IS_ZX279131) {
 			int dret = zx_denali_init(&g_info, bc);
-			u32 chip_total, bbt_cap, dts_cap, total_blks, start_blk, blk, k;
+			u32 total_blks, start_blk, blk, k;
 			bool tail_bbt = (BOARD_HAS_DTS_TAIL_BBT != 0);
 
 			if (dret)
@@ -844,24 +874,7 @@ int zx_spifc_init(void)
 				}
 			}
 			g_info.has_tail_bbt = tail_bbt;
-			chip_total = zx_spifc_flash_total();
-			bbt_cap    = g_info.has_tail_bbt ? zx_spifc_bbt_guard_off() : chip_total;
-			dts_cap    = (BOARD_DTS_FENCE_END > 0x00100000U &&
-				      BOARD_DTS_FENCE_END <= chip_total) ?
-				     BOARD_DTS_FENCE_END : bbt_cap;
-			g_info.fence_end   = min_t(u32, dts_cap, bbt_cap);
-			g_fence_max_page   = g_info.fence_end / SPINAND_PAGE_SIZE;
-			g_info.initialized = true;
-#if IS_ENABLED(CONFIG_ZWRT_PROBE_EDITION)
-			printf("Denali-NAND (PROBE-RO 100%% WRITE-LOCKED [0x%08x..0x%08x), tail_bbt=%s): %s (%02x:%02x:%02x, %u MiB, ecc=%u-bit)\n",
-			       0U, 0U,
-#else
-			printf("Denali-NAND (FENCED [0x%08x..0x%08x), tail_bbt=%s): %s (%02x:%02x:%02x, %u MiB, ecc=%u-bit)\n",
-			       ZWRT_FENCE_START, g_info.fence_end,
-#endif
-			       g_info.has_tail_bbt ? "yes-locked" : "none-ram-bbt",
-			       g_info.model, g_info.id[0], g_info.id[1], g_info.id[2],
-			       g_info.size_mib, g_info.denali_ecc_bits);
+			zx_nand_finish_init(zx_spifc_flash_total(), true);
 			return 0;
 		}
 	}
@@ -940,51 +953,33 @@ int zx_spifc_init(void)
 
 	/* Live 2-die 0xC2 non-aliasing proof: if die 1 page 0 aliases die 0 Stage-1 SPL, clamp @ 128 MiB */
 	{
-		u32 chip_total = zx_spifc_flash_total();
-		u32 die_cap_end = chip_total;
+		u32 die_cap_end = zx_spifc_flash_total();
 		if (g_info.flags & BIT(2)) {
-			u8 d0[32] = { 0 }, d1[32] = { 0 }, st = 0;
-			bool alias = true;
-			if (!spinand_select_die(0) &&
-			    !sfc_xfer(SPI_CMD_PAGE_READ, 3, 0, false, NULL, NULL, 0) &&
-			    !spinand_wait_oip(&st, 20000) &&
-			    !sfc_xfer(SPI_CMD_READ_CACHE, 2, 0, true, d0, NULL, sizeof(d0)) &&
-			    !spinand_select_die(0x10000U) &&
-			    !sfc_xfer(SPI_CMD_PAGE_READ, 3, 0x10000U, false, NULL, NULL, 0) &&
-			    !spinand_wait_oip(&st, 20000) &&
-			    !sfc_xfer(SPI_CMD_READ_CACHE, 2, 0, true, d1, NULL, sizeof(d1))) {
-				alias = (!memcmp(d0, d1, sizeof(d0)) &&
-					 (!memcmp(d0 + 0x10, "133s", 4) || !memcmp(d0 + 0x10, "132s", 4)));
+			u8 d[2][32] = { { 0 }, { 0 } }, st = 0;
+			bool ok = true, alias = true;
+			int die;
+
+			for (die = 0; die < 2 && ok; die++) {
+				u32 pg = die ? 0x10000U : 0U;
+
+				ok = (!spinand_select_die(pg) &&
+				      !sfc_xfer(SPI_CMD_PAGE_READ, 3, pg, false, NULL, NULL, 0) &&
+				      !spinand_wait_oip(&st, 20000) &&
+				      !sfc_xfer(SPI_CMD_READ_CACHE, 2, 0, true, d[die], NULL, sizeof(d[0])));
 			}
+			if (ok)
+				alias = (!memcmp(d[0], d[1], sizeof(d[0])) &&
+					 (!memcmp(d[0] + 0x10, "133s", 4) || !memcmp(d[0] + 0x10, "132s", 4)));
 			spinand_select_die(0);
 			if (alias) {
 				g_info.flags &= ~BIT(2);
 				die_cap_end = 0x08000000U;
-				printf("zwrt_nand: 0xC2 die-select unverified -> clamped fence_end=0x08000000\n");
+				printf("zwrt_nand: 0xC2 alias -> clamp 0x08000000\n");
 			}
 		}
 		g_info.has_tail_bbt = (BOARD_HAS_DTS_TAIL_BBT != 0) || spinand_probe_tail_bbt_oob();
-		{
-			u32 bbt_cap = g_info.has_tail_bbt ? zx_spifc_bbt_guard_off() : chip_total;
-			u32 dts_cap = (BOARD_DTS_FENCE_END > 0x00100000U &&
-				       BOARD_DTS_FENCE_END <= chip_total) ?
-				      BOARD_DTS_FENCE_END : bbt_cap;
-			g_info.fence_end = min_t(u32, die_cap_end, min_t(u32, dts_cap, bbt_cap));
-		}
+		zx_nand_finish_init(die_cap_end, false);
 	}
-	g_fence_max_page    = g_info.fence_end / SPINAND_PAGE_SIZE;
-	g_info.initialized  = true;
-
-#if IS_ENABLED(CONFIG_ZWRT_PROBE_EDITION)
-	printf("SPI-NAND (PROBE-RO 100%% WRITE-LOCKED [0x%08x..0x%08x), tail_bbt=%s): %s (%02x:%02x:%02x, %u MiB, timing=0x%08x)\n",
-	       0U, 0U,
-#else
-	printf("SPI-NAND (FENCED [0x%08x..0x%08x), tail_bbt=%s): %s (%02x:%02x:%02x, %u MiB, timing=0x%08x)\n",
-	       ZWRT_FENCE_START, g_info.fence_end,
-#endif
-	       g_info.has_tail_bbt ? "yes-locked" : "none-ram-bbt",
-	       g_info.model, g_info.id[0], g_info.id[1], g_info.id[2],
-	       g_info.size_mib, g_info.spifc_timing);
 	return 0;
 #else
 	printf("zwrt_nand: SPI-NAND driver disabled on Denali-only build (boot_ctrl=0x%08x)\n",

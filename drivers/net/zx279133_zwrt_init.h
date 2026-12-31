@@ -1117,6 +1117,26 @@ static __maybe_unused int zx279133_np_reset_prepare(struct zx279133_eth *eth)
 	return 0;
 }
 
+struct zx279133_reg_rmw {
+	u32 off;
+	u32 mask;
+	u32 val;
+};
+
+static noinline __maybe_unused void zx279133_rmw_seq(
+	void __iomem *base, const struct zx279133_reg_rmw *seq, unsigned int n)
+{
+	unsigned int i;
+
+	for (i = 0; i < n; i++) {
+		void __iomem *reg = (u8 __iomem *)base + seq[i].off;
+		u32 v = (seq[i].mask == ~0U) ? seq[i].val :
+			((readl(reg) & ~seq[i].mask) | seq[i].val);
+
+		writel(v, reg);
+	}
+}
+
 static noinline __maybe_unused void zx279133_save_offs(
 	const void __iomem *base, const u32 *offs, u32 *dst, unsigned int n)
 {
@@ -1211,62 +1231,43 @@ static __maybe_unused const u32 zx279133_bmu_offsets[] = {
 
 static __maybe_unused void zx279133_bmu_prepare(struct zx279133_eth *eth)
 {
-	u32 normal_count = eth->bmu_normal_count ?: ZX279133_BMU_NORMAL_COUNT;
-	phys_addr_t normal_base = eth->bmu_base + ZX279133_BMU_BPPE_SIZE;
-	phys_addr_t jumbo_base = normal_base +
-		(phys_addr_t)normal_count * ZX279133_BMU_NORMAL_SIZE;
-	phys_addr_t desc_base = jumbo_base +
-		ZX279133_BMU_JUMBO_COUNT * ZX279133_BMU_JUMBO_SIZE;
+	enum {
+		NC = ZX279133_BMU_NORMAL_COUNT,
+		JC = ZX279133_BMU_JUMBO_COUNT,
+	};
+	static const struct zx279133_reg_rmw seq[] = {
+		{ ZX279133_BMU_BPPI_THRESH, ~0U, 0x0104c040U },
+		{ ZX279133_BMU_BPO_THRESH, ~0U, 0x0104c040U },
+		{ ZX279133_BMU_BPPE_BASE, ~0U, (u32)ZWRT_ETH_BMU_BASE },
+		{ ZX279133_BMU_JUMBO_BPPE_BASE, ~0U, (u32)(ZWRT_ETH_BMU_BASE + ZX279133_BMU_JUMBO_BPPE_OFFSET) },
+		{ ZX279133_BMU_DESC_BASE, ~0U, (u32)(ZWRT_ETH_BMU_BASE + ZX279133_BMU_BPPE_SIZE + NC * ZX279133_BMU_NORMAL_SIZE + JC * ZX279133_BMU_JUMBO_SIZE) },
+		{ ZX279133_BMU_NORMAL_BASE, ~0U, (u32)(ZWRT_ETH_BMU_BASE + ZX279133_BMU_BPPE_SIZE) },
+		{ ZX279133_BMU_JUMBO_BASE, ~0U, (u32)(ZWRT_ETH_BMU_BASE + ZX279133_BMU_BPPE_SIZE + NC * ZX279133_BMU_NORMAL_SIZE) },
+		{ ZX279133_BMU_BUFFER_SIZE, ~0U, ZX279133_BMU_NORMAL_SIZE | (ZX279133_BMU_JUMBO_SIZE << 16) },
+		{ ZX279133_BMU_NORMAL_CFG, ~0U, NC << 16 },
+		{ ZX279133_BMU_JUMBO_CFG, ~0U, JC << 16 },
+		{ ZX279133_BMU_NORMAL_INDEX_MAX, ~0U, (NC >> 5) - 1 },
+		{ ZX279133_BMU_JUMBO_INDEX_MAX, ~0U, (JC >> 5) - 1 },
+		{ ZX279133_BMU_NORMAL_RLS_CFG, ~0U, NC << 16 },
+		{ ZX279133_BMU_JUMBO_RLS_CFG, ~0U, JC << 16 },
+		{ ZX279133_BMU_NORMAL_COUNT_REG, ~0U, NC },
+		{ ZX279133_BMU_JUMBO_COUNT_REG, ~0U, JC },
+		{ ZX279133_BMU_USABLE_SIZE, ~0U, ZX279133_GREG_BUFFER_USABLE_VALUE },
+		{ ZX279133_BMU_ENABLE, ~0U, 1U },
+	};
 	unsigned int i;
 
-	(void)eth->bmu_saved;
-
 	writel(0, eth->base + ZX279133_BMU_ENABLE);
-	for (i = 0; i < normal_count; i++)
+	for (i = 0; i < NC; i++)
 		iowrite16be(i, eth->bmu_mem + 2 * i);
-	for (i = 0; i < ZX279133_BMU_JUMBO_COUNT; i++)
+	for (i = 0; i < JC; i++)
 		iowrite16be(i, eth->bmu_mem + ZX279133_BMU_JUMBO_BPPE_OFFSET +
 			    2 * i);
 	/* Publish both BPPE tables before enabling the BMU. */
 	wmb();
 
-	writel(0x0104c040, eth->base + ZX279133_BMU_BPPI_THRESH);
-	writel(0x0104c040, eth->base + ZX279133_BMU_BPO_THRESH);
-	writel(lower_32_bits(eth->bmu_base),
-	       eth->base + ZX279133_BMU_BPPE_BASE);
-	writel(lower_32_bits(eth->bmu_base + ZX279133_BMU_JUMBO_BPPE_OFFSET),
-	       eth->base + ZX279133_BMU_JUMBO_BPPE_BASE);
-	writel(lower_32_bits(desc_base), eth->base + ZX279133_BMU_DESC_BASE);
-	writel(lower_32_bits(normal_base), eth->base + ZX279133_BMU_NORMAL_BASE);
-	writel(lower_32_bits(jumbo_base), eth->base + ZX279133_BMU_JUMBO_BASE);
-	writel(ZX279133_BMU_NORMAL_SIZE |
-	       ZX279133_BMU_JUMBO_SIZE << 16,
-	       eth->base + ZX279133_BMU_BUFFER_SIZE);
-	writel(normal_count << 16,
-	       eth->base + ZX279133_BMU_NORMAL_CFG);
-	writel(ZX279133_BMU_JUMBO_COUNT << 16,
-	       eth->base + ZX279133_BMU_JUMBO_CFG);
-	writel((normal_count >> 5) - 1,
-	       eth->base + ZX279133_BMU_NORMAL_INDEX_MAX);
-	writel((ZX279133_BMU_JUMBO_COUNT >> 5) - 1,
-	       eth->base + ZX279133_BMU_JUMBO_INDEX_MAX);
-	writel(normal_count << 16,
-	       eth->base + ZX279133_BMU_NORMAL_RLS_CFG);
-	writel(ZX279133_BMU_JUMBO_COUNT << 16,
-	       eth->base + ZX279133_BMU_JUMBO_RLS_CFG);
-	writel(normal_count,
-	       eth->base + ZX279133_BMU_NORMAL_COUNT_REG);
-	writel(ZX279133_BMU_JUMBO_COUNT,
-	       eth->base + ZX279133_BMU_JUMBO_COUNT_REG);
-	writel(ZX279133_GREG_BUFFER_USABLE_VALUE,
-	       eth->base + ZX279133_BMU_USABLE_SIZE);
-	writel(1, eth->base + ZX279133_BMU_ENABLE);
-	/*
-	 * ZX279132 BMU_BPPI_THRESH (0x3c004) has 8-bit [7:0]/[15:8] fields
-	 * (vs 9-bit on ZX279133); vendor tm_bmu_init keeps 0x0104c040 and
-	 * never writes 0x01058080 (which collapses low==high==0x80 and sets
-	 * reserved BIT(16)).
-	 */
+	zx279133_rmw_seq(eth->base, seq, ARRAY_SIZE(seq));
+	/* ZX279132 BMU_BPPI_THRESH uses 8-bit [7:0]/[15:8] fields; keep 0x0104c040. */
 	if (!(BOARD_IS_ZX279132 != 0))
 		writel(0x01058080, eth->base + ZX279133_BMU_BPPI_THRESH);
 	eth->bmu_prepared = true;
@@ -1510,85 +1511,52 @@ static __maybe_unused bool zx279132_red_skip_reg(u32 off)
 
 static __maybe_unused void zx279133_red_prepare(struct zx279133_eth *eth)
 {
-	u32 normal_count = eth->bmu_normal_count ?: ZX279133_BMU_NORMAL_COUNT;
-	u32 in_share_max = (normal_count < ZX279133_BMU_ONU_NORMAL_COUNT) ?
-			   0x1000 : 0x1400;
-	u32 up_in_share_max = (normal_count < ZX279133_BMU_ONU_NORMAL_COUNT) ?
-			      0x0e00 : 0x1200;
-	unsigned int i;
-
-	for (i = 0; i < ARRAY_SIZE(zx279133_red_offsets); i++) {
-		if ((BOARD_IS_ZX279132 != 0) &&
-		    zx279132_red_skip_reg(zx279133_red_offsets[i])) {
-			eth->red_saved[i] = 0;
-			continue;
-		}
-		eth->red_saved[i] = readl(eth->base + zx279133_red_offsets[i]);
-	}
+	enum {
+		IN_SHARE_MAX = (ZX279133_BMU_NORMAL_COUNT < ZX279133_BMU_ONU_NORMAL_COUNT) ? 0x1000U : 0x1400U,
+		UP_IN_SHARE_MAX = (ZX279133_BMU_NORMAL_COUNT < ZX279133_BMU_ONU_NORMAL_COUNT) ? 0x0e00U : 0x1200U,
+	};
 
 	if ((BOARD_IS_ZX279132 != 0)) {
-		/*
-		 * G7615 np.ko red_init (0xa2a60): RED_CFG=0x16 (cfg_enable=2 |
-		 * share_mode | open_out_en), ALL_SHARE_MAX (0x20050)=0x5800,
-		 * CW_IN_SHARE_MAX (0x20068)=0x500 (CPU/IDM + WOE admission),
-		 * and 0x20088 = (0x20 << 16) | 0x400 (np1/cw desc watermarks).
-		 * Skip CPU133-only 0x2024c/0x20260..74/0x20344..7c.
-		 */
-		eth->red_132_saved[0] =
-			readl(eth->base + ZX279132_RED_ALL_SHARE_MAX);
-		eth->red_132_saved[1] =
-			readl(eth->base + ZX279132_RED_CW_IN_SHARE_MAX);
+		/* ZX279132 RED admission and descriptor watermarks. */
+		static const struct zx279133_reg_rmw seq132[] = {
+			{ ZX279133_RED_CFG, ZX279132_RED_CFG_MASK, ZX279132_RED_CFG_VALUE },
+			{ ZX279132_RED_ALL_SHARE_MAX, ZX279133_RED_LOW16_MASK, 0x5800U },
+			{ ZX279133_RED_IN_SHARE_MAX, ZX279133_RED_SHARE14_MASK, IN_SHARE_MAX },
+			{ ZX279132_RED_CW_IN_SHARE_MAX, ZX279133_RED_SHARE14_MASK, 0x500U },
+			{ ZX279133_RED_UP_IN_SHARE_MAX, ZX279133_RED_SHARE14_MASK, UP_IN_SHARE_MAX },
+			{ ZX279133_RED_DOWN_IN_SHARE_MAX, ZX279133_RED_SHARE14_MASK, 0x400U },
+			{ ZX279133_RED_UP_OUT_MAX, ZX279133_RED_LOW16_MASK, 0x1000U },
+			{ ZX279133_RED_DOWN_OUT_MAX, ZX279133_RED_LOW16_MASK, 0x3000U },
+			{ ZX279133_RED_ALL_OUT_SHARE_MAX, ZX279133_RED_LOW16_MASK, 0x4000U },
+			{ ZX279133_RED_DESC_WATERMARK, ~0U, 0x60002000U },
+			{ ZX279133_RED_IDM_DESC_WATERMARK, ~0U, 0x00200400U },
+		};
 
-		writel((eth->red_saved[0] & ~ZX279132_RED_CFG_MASK) |
-		       ZX279132_RED_CFG_VALUE,
-		       eth->base + ZX279133_RED_CFG);
-		writel((eth->red_132_saved[0] & ~ZX279133_RED_LOW16_MASK) |
-		       0x5800U, eth->base + ZX279132_RED_ALL_SHARE_MAX);
-		writel((eth->red_saved[1] & ~ZX279133_RED_SHARE14_MASK) |
-		       in_share_max, eth->base + ZX279133_RED_IN_SHARE_MAX);
-		writel((eth->red_132_saved[1] & ~ZX279133_RED_SHARE14_MASK) |
-		       0x500U, eth->base + ZX279132_RED_CW_IN_SHARE_MAX);
-		writel((eth->red_saved[5] & ~ZX279133_RED_SHARE14_MASK) |
-		       up_in_share_max, eth->base + ZX279133_RED_UP_IN_SHARE_MAX);
-		writel((eth->red_saved[6] & ~ZX279133_RED_SHARE14_MASK) | 0x400,
-		       eth->base + ZX279133_RED_DOWN_IN_SHARE_MAX);
-		writel((eth->red_saved[7] & ~ZX279133_RED_LOW16_MASK) | 0x1000,
-		       eth->base + ZX279133_RED_UP_OUT_MAX);
-		writel((eth->red_saved[8] & ~ZX279133_RED_LOW16_MASK) | 0x3000,
-		       eth->base + ZX279133_RED_DOWN_OUT_MAX);
-		writel((eth->red_saved[9] & ~ZX279133_RED_LOW16_MASK) | 0x4000,
-		       eth->base + ZX279133_RED_ALL_OUT_SHARE_MAX);
-		writel(0x60002000, eth->base + ZX279133_RED_DESC_WATERMARK);
-		writel(0x00200400, eth->base + ZX279133_RED_IDM_DESC_WATERMARK);
+		zx279133_rmw_seq(eth->base, seq132, ARRAY_SIZE(seq132));
 		zx279133_red_buffer_prepare(eth);
 		eth->red_prepared = true;
 		return;
 	}
 
-	writel((eth->red_saved[0] & ~ZX279133_RED_CFG_MASK) | 0x7e,
-	       eth->base + ZX279133_RED_CFG);
-	writel((eth->red_saved[1] & ~ZX279133_RED_SHARE14_MASK) | in_share_max,
-	       eth->base + ZX279133_RED_IN_SHARE_MAX);
-	writel(0x000a0001, eth->base + ZX279133_RED_CPU133_CFG);
-	writel((eth->red_saved[3] & ~ZX279133_RED_SHARE15_MASK) | 0x500,
-	       eth->base + ZX279133_RED_IDM_IN_SHARE_MAX);
-	writel((eth->red_saved[4] & ~ZX279133_RED_SHARE15_MASK) | 0x500,
-	       eth->base + ZX279133_RED_WOE_IN_SHARE_MAX);
-	writel((eth->red_saved[5] & ~ZX279133_RED_SHARE14_MASK) |
-	       up_in_share_max, eth->base + ZX279133_RED_UP_IN_SHARE_MAX);
-	writel((eth->red_saved[6] & ~ZX279133_RED_SHARE14_MASK) | 0x400,
-	       eth->base + ZX279133_RED_DOWN_IN_SHARE_MAX);
-	writel((eth->red_saved[7] & ~ZX279133_RED_LOW16_MASK) | 0x1000,
-	       eth->base + ZX279133_RED_UP_OUT_MAX);
-	writel((eth->red_saved[8] & ~ZX279133_RED_LOW16_MASK) | 0x3000,
-	       eth->base + ZX279133_RED_DOWN_OUT_MAX);
-	writel((eth->red_saved[9] & ~ZX279133_RED_LOW16_MASK) | 0x4000,
-	       eth->base + ZX279133_RED_ALL_OUT_SHARE_MAX);
-	writel((eth->red_saved[10] & ~ZX279133_RED_SHARE15_MASK) | 0x3000,
-	       eth->base + ZX279133_RED_WOE_OUT_SHARE_MAX);
-	writel(0x60002000, eth->base + ZX279133_RED_DESC_WATERMARK);
-	writel((eth->red_saved[12] & ~ZX279133_RED_LOW16_MASK) | 0x500,
-	       eth->base + ZX279133_RED_IDM_DESC_WATERMARK);
+	{
+		static const struct zx279133_reg_rmw seq133[] = {
+			{ ZX279133_RED_CFG, ZX279133_RED_CFG_MASK, 0x7eU },
+			{ ZX279133_RED_IN_SHARE_MAX, ZX279133_RED_SHARE14_MASK, IN_SHARE_MAX },
+			{ ZX279133_RED_CPU133_CFG, ~0U, 0x000a0001U },
+			{ ZX279133_RED_IDM_IN_SHARE_MAX, ZX279133_RED_SHARE15_MASK, 0x500U },
+			{ ZX279133_RED_WOE_IN_SHARE_MAX, ZX279133_RED_SHARE15_MASK, 0x500U },
+			{ ZX279133_RED_UP_IN_SHARE_MAX, ZX279133_RED_SHARE14_MASK, UP_IN_SHARE_MAX },
+			{ ZX279133_RED_DOWN_IN_SHARE_MAX, ZX279133_RED_SHARE14_MASK, 0x400U },
+			{ ZX279133_RED_UP_OUT_MAX, ZX279133_RED_LOW16_MASK, 0x1000U },
+			{ ZX279133_RED_DOWN_OUT_MAX, ZX279133_RED_LOW16_MASK, 0x3000U },
+			{ ZX279133_RED_ALL_OUT_SHARE_MAX, ZX279133_RED_LOW16_MASK, 0x4000U },
+			{ ZX279133_RED_WOE_OUT_SHARE_MAX, ZX279133_RED_SHARE15_MASK, 0x3000U },
+			{ ZX279133_RED_DESC_WATERMARK, ~0U, 0x60002000U },
+			{ ZX279133_RED_IDM_DESC_WATERMARK, ZX279133_RED_LOW16_MASK, 0x500U },
+		};
+
+		zx279133_rmw_seq(eth->base, seq133, ARRAY_SIZE(seq133));
+	}
 	zx279133_red_np1_prepare(eth);
 	zx279133_red_buffer_prepare(eth);
 	eth->red_prepared = true;
@@ -1605,32 +1573,36 @@ static __maybe_unused const u32 zx279133_ssch_offsets[] = {
 	ZX279133_SSCH_QUEUE_ENABLE1,
 };
 
-/*
- * OEM np.ko:ssch_ind_write (0x5ae14): command precedes data (poll 0x2c018
- * BIT(0) -> write 0x2c014 -> poll 0x2c018 BIT(0) -> write 0x2c01c), serialized
- * under np_ind_lock with 0x00b8 BIT(6) scheduler auto-gate cleared.
- */
-static noinline __maybe_unused int zx279133_ssch_ind_write_locked(struct zx279133_eth *eth, u8 ram,
-					  u8 index, u32 val)
+/* Shared scheduler indirect-RAM write (CMD=+0, DONE=+4, DATA=+8). */
+static noinline __maybe_unused int zx279133_sch_ind_write_locked(
+	struct zx279133_eth *eth, u32 cmd_off, u32 cmd_mask, u32 idx_mask,
+	u8 ram, u16 index, u32 val)
 {
 	u32 cmd, status;
 	int ret;
 
-	ret = __zwrt_poll_fn(eth->base + ZX279133_SSCH_IND_DONE, &status, (ZX279133_SSCH_IND_DONE_BIT), 0U, true, 1, (((ulong)(1000) / ((1) ? (1) : 1UL)) + 5UL));
+	ret = __zwrt_poll_fn(eth->base + cmd_off + 4U, &status, BIT(0), 0U, true, 1, 1005UL);
 	if (ret)
 		return ret;
 
-	cmd = (readl(eth->base + ZX279133_SSCH_IND_CMD) &
-	       ~ZX279133_SSCH_IND_CMD_MASK) |
-	      ((u32)(ram & 0xfU) << 22) | (index & 0x7fU);
-	writel(cmd, eth->base + ZX279133_SSCH_IND_CMD);
+	cmd = (readl(eth->base + cmd_off) & ~cmd_mask) |
+	      ((u32)(ram & 0xfU) << 22) | (index & idx_mask);
+	writel(cmd, eth->base + cmd_off);
 
-	ret = __zwrt_poll_fn(eth->base + ZX279133_SSCH_IND_DONE, &status, (ZX279133_SSCH_IND_DONE_BIT), 0U, true, 1, (((ulong)(1000) / ((1) ? (1) : 1UL)) + 5UL));
+	ret = __zwrt_poll_fn(eth->base + cmd_off + 4U, &status, BIT(0), 0U, true, 1, 1005UL);
 	if (ret)
 		return ret;
 
-	writel(val, eth->base + ZX279133_SSCH_IND_DATA);
+	writel(val, eth->base + cmd_off + 8U);
 	return 0;
+}
+
+static inline int zx279133_ssch_ind_write_locked(struct zx279133_eth *eth, u8 ram,
+						 u8 index, u32 val)
+{
+	return zx279133_sch_ind_write_locked(eth, ZX279133_SSCH_IND_CMD,
+					     ZX279133_SSCH_IND_CMD_MASK, 0x7fU,
+					     ram, index, val);
 }
 
 static __maybe_unused int zx279133_ssch_prepare(struct zx279133_eth *eth)
@@ -1793,33 +1765,12 @@ static __maybe_unused const u32 zx279133_usch_offsets[] = {
 	ZX279133_USCH_SW_AGE_CFG,
 };
 
-/*
- * OEM np.ko:usch_ind_write (0x5ec6c) + usch_set_indirect_rw_cmd (0x5e920):
- * command precedes data (poll 0x28018 BIT(0) -> write 0x28014 -> poll 0x28018
- * BIT(0) -> write 0x2801c), serialized under np_ind_lock with 0x00b8 BIT(6)
- * scheduler auto-gate cleared across the transaction.
- */
-static noinline __maybe_unused int zx279133_usch_ind_write_locked(struct zx279133_eth *eth, u8 ram,
-					  u16 index, u32 val)
+static inline int zx279133_usch_ind_write_locked(struct zx279133_eth *eth, u8 ram,
+						 u16 index, u32 val)
 {
-	u32 cmd, status;
-	int ret;
-
-	ret = __zwrt_poll_fn(eth->base + ZX279133_USCH_IND_DONE, &status, (ZX279133_USCH_IND_DONE_BIT), 0U, true, 1, (((ulong)(1000) / ((1) ? (1) : 1UL)) + 5UL));
-	if (ret)
-		return ret;
-
-	cmd = (readl(eth->base + ZX279133_USCH_IND_CMD) &
-	       ~ZX279133_USCH_IND_CMD_MASK) |
-	      ((u32)(ram & 0xfU) << 22) | (index & 0x1ffU);
-	writel(cmd, eth->base + ZX279133_USCH_IND_CMD);
-
-	ret = __zwrt_poll_fn(eth->base + ZX279133_USCH_IND_DONE, &status, (ZX279133_USCH_IND_DONE_BIT), 0U, true, 1, (((ulong)(1000) / ((1) ? (1) : 1UL)) + 5UL));
-	if (ret)
-		return ret;
-
-	writel(val, eth->base + ZX279133_USCH_IND_DATA);
-	return 0;
+	return zx279133_sch_ind_write_locked(eth, ZX279133_USCH_IND_CMD,
+					     ZX279133_USCH_IND_CMD_MASK, 0x1ffU,
+					     ram, index, val);
 }
 
 static __maybe_unused int zx279133_usch_prepare(struct zx279133_eth *eth)
@@ -1829,21 +1780,12 @@ static __maybe_unused int zx279133_usch_prepare(struct zx279133_eth *eth)
 	int ret = 0;
 
 	zx279133_save_offs(eth->base, zx279133_usch_offsets, eth->usch_saved, ARRAY_SIZE(zx279133_usch_offsets));
-	for (tcont = 0; tcont < ZX279133_USCH_TCONT_COUNT; tcont++)
-		eth->usch_mount_saved[tcont] =
-			readl(eth->base + ZX279133_USCH_QUESCH_MOUNT(tcont));
 	eth->usch_prepared = true;
 
 	/*
-	 * SoC-level cold-start initialization across all boards (SR1010,
-	 * SR1010 Max, and PON ONUs) without relying on U-Boot residuals:
-	 *  1. Quiesce USCH_CFG (0x28000) and clear USCH_SW_AGE_CFG (0x28008).
-	 *  2. Mount all 8 queues Q0..Q7 onto stage-2 secsch 0 (0x000000ff) at
-	 *     0x28340 + 4*tcont for all 40 T-CONTs per OEM switch.ko:sw_qos_init
-	 *     (0xb0e0..0xb1a4) + np.ko:usch_set_quesch_mount_tcont_que (0x5f4a8).
-	 *  3. Initialize all 10 writable USCH indirect RAMs (RAM 0..3, 5..10)
-	 *     and enable DWRR + secsch DWRR + non-drop aging (USCH_CFG = 0x4e,
-	 *     all four pon/quesch/tcont/pq shaper bits [7,5,4,0] = 0).
+	 * Cold-start USCH initialization: quiesce USCH_CFG / SW_AGE_CFG,
+	 * mount Q0..Q7 onto stage-2 secsch 0 across all 40 T-CONTs, then
+	 * initialize writable USCH indirect RAMs and enable DWRR.
 	 */
 	writel(eth->usch_saved[0] &
 	       ~(ZX279133_USCH_PON_SHARP_EN | ZX279133_USCH_CFG_MASK),
@@ -2328,71 +2270,39 @@ static inline u32 zx279133_smct_scale_th(u32 base_th, u32 delta)
 }
 
 /*
- * F7005MV3 np.ko smct_init (0xd3a4..0xd698):
- *  - On 8,192-buffer BMU pools (delta = 0), program exact OEM watermarks
- *    (0x1a00..0x1fff).
- *  - On smaller BMU pools (e.g. 6,144 buffers, delta = 0x800), shift all
- *    14-bit watermarks down by delta (0x1200..0x17ff) so tail-drop always
- *    fires strictly before exhausting the physical BMU pool.
+ * Scale SMCT 14-bit tail-drop watermarks proportionally when the active
+ * BMU pool is smaller than the 8,192-buffer reference size.
  */
+#define ZX_SMCT_DELTA ((ZX279133_BMU_NORMAL_COUNT < ZX279133_BMU_SMCT_REF_COUNT) ? \
+		       (ZX279133_BMU_SMCT_REF_COUNT - ZX279133_BMU_NORMAL_COUNT) : 0U)
+#define ZX_SMCT_SC(b) ((ZX_SMCT_DELTA >= (b) || (b) - ZX_SMCT_DELTA < 0x100U) ? \
+		       0x100U : (((b) - ZX_SMCT_DELTA) & ZX279133_SMCT_MC_TH_MASK))
+#define ZX_SMCT_PAIR(lo, hi) (ZX_SMCT_SC(lo) | (ZX_SMCT_SC(hi) << ZX279133_SMCT_PAIR_HI_SHIFT))
+
 static __maybe_unused void zx279133_smct_prepare(struct zx279133_eth *eth)
 {
-	u32 normal_count = eth->bmu_normal_count ?: ZX279133_BMU_NORMAL_COUNT;
-	u32 delta = (normal_count < ZX279133_BMU_SMCT_REF_COUNT) ?
-		    (ZX279133_BMU_SMCT_REF_COUNT - normal_count) : 0;
-	u32 sel_cfg0 = zx279133_smct_scale_th(ZX279133_SMCT_SEL_CFG0_VALUE,
-					      delta);
-	u32 sel_cfg1 = zx279133_smct_scale_th(ZX279133_SMCT_SEL_CFG1_VALUE,
-					      delta);
-	u32 cos_th = zx279133_smct_scale_th(ZX279133_SMCT_COS_TH_VALUE, delta);
-	u32 cos7_th = zx279133_smct_scale_th(ZX279133_SMCT_COS7_TH_VALUE,
-					     delta);
-	u32 cos_last = zx279133_smct_scale_th(ZX279133_SMCT_COS_LAST_VALUE,
-					      delta);
-	u32 inport_th = zx279133_smct_scale_th(ZX279133_SMCT_INPORT_TH_VALUE,
-					       delta);
-	u32 mc_th = zx279133_smct_scale_th(ZX279133_SMCT_MC_TH_VALUE, delta);
-	u32 np1_th = zx279133_smct_scale_th(ZX279133_SMCT_NP1_TH_VALUE, delta);
-	u32 cos_pairs[4] = {
-		cos_th | cos_th << ZX279133_SMCT_PAIR_HI_SHIFT,
-		cos_th | cos_th << ZX279133_SMCT_PAIR_HI_SHIFT,
-		cos_th | cos_th << ZX279133_SMCT_PAIR_HI_SHIFT,
-		cos_last | cos7_th << ZX279133_SMCT_PAIR_HI_SHIFT,
+	static const struct zx279133_reg_rmw seq[] = {
+		{ ZX279133_SMCT_SEL_CFG0, ZX279133_SMCT_MC_TH_MASK, ZX_SMCT_SC(ZX279133_SMCT_SEL_CFG0_VALUE) },
+		{ ZX279133_SMCT_SEL_CFG1, ZX279133_SMCT_MC_TH_MASK, ZX_SMCT_SC(ZX279133_SMCT_SEL_CFG1_VALUE) },
+		{ ZX279133_SMCT_CTRL, ~0U, ZX279133_SMCT_CTRL_VALUE },
+		{ ZX279133_SMCT_COS_TH0 + 0x00, ~(u32)ZX279133_SMCT_PAIR_PRESERVE_MASK, ZX_SMCT_PAIR(ZX279133_SMCT_COS_TH_VALUE, ZX279133_SMCT_COS_TH_VALUE) },
+		{ ZX279133_SMCT_COS_TH0 + 0x04, ~(u32)ZX279133_SMCT_PAIR_PRESERVE_MASK, ZX_SMCT_PAIR(ZX279133_SMCT_COS_TH_VALUE, ZX279133_SMCT_COS_TH_VALUE) },
+		{ ZX279133_SMCT_COS_TH0 + 0x08, ~(u32)ZX279133_SMCT_PAIR_PRESERVE_MASK, ZX_SMCT_PAIR(ZX279133_SMCT_COS_TH_VALUE, ZX279133_SMCT_COS_TH_VALUE) },
+		{ ZX279133_SMCT_COS_TH0 + 0x0c, ~(u32)ZX279133_SMCT_PAIR_PRESERVE_MASK, ZX_SMCT_PAIR(ZX279133_SMCT_COS_LAST_VALUE, ZX279133_SMCT_COS7_TH_VALUE) },
+		{ ZX279133_SMCT_INPORT_TH0 + 0x00, ~(u32)ZX279133_SMCT_PAIR_PRESERVE_MASK, ZX_SMCT_PAIR(ZX279133_SMCT_INPORT_TH_VALUE, ZX279133_SMCT_INPORT_TH_VALUE) },
+		{ ZX279133_SMCT_INPORT_TH0 + 0x04, ~(u32)ZX279133_SMCT_PAIR_PRESERVE_MASK, ZX_SMCT_PAIR(ZX279133_SMCT_INPORT_TH_VALUE, ZX279133_SMCT_INPORT_TH_VALUE) },
+		{ ZX279133_SMCT_INPORT_TH0 + 0x08, ~(u32)ZX279133_SMCT_PAIR_PRESERVE_MASK, ZX_SMCT_PAIR(ZX279133_SMCT_INPORT_TH_VALUE, ZX279133_SMCT_INPORT_TH_VALUE) },
+		{ ZX279133_SMCT_INPORT_TH0 + 0x0c, ~(u32)ZX279133_SMCT_PAIR_PRESERVE_MASK, ZX_SMCT_PAIR(ZX279133_SMCT_INPORT_TH_VALUE, ZX279133_SMCT_INPORT_TH_VALUE) },
+		{ ZX279133_SMCT_INPORT_TH0 + 0x10, ~(u32)ZX279133_SMCT_PAIR_PRESERVE_MASK, ZX_SMCT_PAIR(ZX279133_SMCT_COS7_TH_VALUE, ZX279133_SMCT_INPORT_TH_VALUE) },
+		{ ZX279133_SMCT_INPORT_TH0 + 0x14, ~(u32)ZX279133_SMCT_PAIR_PRESERVE_MASK, ZX_SMCT_PAIR(ZX279133_SMCT_INPORT_TH_VALUE, ZX279133_SMCT_COS7_TH_VALUE) },
+		{ ZX279133_SMCT_INPORT_TH0 + 0x18, ~(u32)ZX279133_SMCT_PAIR_PRESERVE_MASK, ZX_SMCT_PAIR(ZX279133_SMCT_COS_LAST_VALUE, ZX279133_SMCT_COS_LAST_VALUE) },
+		{ ZX279133_SMCT_INPORT_TH0 + 0x1c, ~(u32)ZX279133_SMCT_PAIR_PRESERVE_MASK, ZX_SMCT_PAIR(ZX279133_SMCT_COS_LAST_VALUE, ZX279133_SMCT_INPORT_TH_VALUE) },
+		{ ZX279133_SMCT_MC_TH, ZX279133_SMCT_MC_TH_MASK, ZX_SMCT_SC(ZX279133_SMCT_MC_TH_VALUE) },
+		{ ZX279133_SMCT_NP1_TH, ZX279133_SMCT_MC_TH_MASK, ZX_SMCT_SC(ZX279133_SMCT_NP1_TH_VALUE) },
+		{ ZX279133_SMCT_IDM_SSCH_TH, ~(u32)ZX279133_SMCT_PAIR_PRESERVE_MASK, ZX_SMCT_PAIR(ZX279133_SMCT_NP1_TH_VALUE, ZX279133_SMCT_NP1_TH_VALUE) },
 	};
-	u32 inport_pairs[8] = {
-		inport_th | inport_th << ZX279133_SMCT_PAIR_HI_SHIFT,
-		inport_th | inport_th << ZX279133_SMCT_PAIR_HI_SHIFT,
-		inport_th | inport_th << ZX279133_SMCT_PAIR_HI_SHIFT,
-		inport_th | inport_th << ZX279133_SMCT_PAIR_HI_SHIFT,
-		cos7_th | inport_th << ZX279133_SMCT_PAIR_HI_SHIFT,
-		inport_th | cos7_th << ZX279133_SMCT_PAIR_HI_SHIFT,
-		cos_last | cos_last << ZX279133_SMCT_PAIR_HI_SHIFT,
-		cos_last | inport_th << ZX279133_SMCT_PAIR_HI_SHIFT,
-	};
-	unsigned int i;
 
-	zx279133_save_offs(eth->base, zx279133_smct_offsets, eth->smct_saved, ARRAY_SIZE(zx279133_smct_offsets));
-
-	writel((eth->smct_saved[0] & ~ZX279133_SMCT_MC_TH_MASK) | sel_cfg0,
-	       eth->base + ZX279133_SMCT_SEL_CFG0);
-	writel((eth->smct_saved[1] & ~ZX279133_SMCT_MC_TH_MASK) | sel_cfg1,
-	       eth->base + ZX279133_SMCT_SEL_CFG1);
-	writel(ZX279133_SMCT_CTRL_VALUE, eth->base + ZX279133_SMCT_CTRL);
-	for (i = 0; i < ARRAY_SIZE(cos_pairs); i++)
-		writel((eth->smct_saved[3 + i] &
-			ZX279133_SMCT_PAIR_PRESERVE_MASK) | cos_pairs[i],
-		       eth->base + ZX279133_SMCT_COS_TH0 + 4 * i);
-	for (i = 0; i < ARRAY_SIZE(inport_pairs); i++)
-		writel((eth->smct_saved[7 + i] &
-			ZX279133_SMCT_PAIR_PRESERVE_MASK) | inport_pairs[i],
-		       eth->base + ZX279133_SMCT_INPORT_TH0 + 4 * i);
-	writel((eth->smct_saved[15] & ~ZX279133_SMCT_MC_TH_MASK) | mc_th,
-	       eth->base + ZX279133_SMCT_MC_TH);
-	writel((eth->smct_saved[16] & ~ZX279133_SMCT_MC_TH_MASK) | np1_th,
-	       eth->base + ZX279133_SMCT_NP1_TH);
-	writel((eth->smct_saved[17] & ZX279133_SMCT_PAIR_PRESERVE_MASK) |
-	       np1_th | np1_th << ZX279133_SMCT_PAIR_HI_SHIFT,
-	       eth->base + ZX279133_SMCT_IDM_SSCH_TH);
+	zx279133_rmw_seq(eth->base, seq, ARRAY_SIZE(seq));
 	eth->smct_prepared = true;
 }
 

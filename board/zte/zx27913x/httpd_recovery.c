@@ -762,8 +762,8 @@ static noinline void http_queue_response_ext(struct tcp_slot *s, const char *sta
 	tcp_pump_tx(s);
 }
 
-static inline void http_queue_response(struct tcp_slot *s, const char *status,
-				const char *ctype, const void *body, u32 body_len)
+static noinline void http_queue_response(struct tcp_slot *s, const char *status,
+					 const char *ctype, const void *body, u32 body_len)
 {
 	http_queue_response_ext(s, status, ctype, NULL, body, body_len);
 }
@@ -831,6 +831,34 @@ static noinline void http_json_okf(struct tcp_slot *s, const char *fmt, ...)
 	va_start(ap, fmt);
 	http_vjson_status(s, "200 OK", fmt, ap);
 	va_end(ap);
+}
+
+static noinline __maybe_unused void http_json_ok_kv(struct tcp_slot *s, const char *fmt, ...)
+	__attribute__((format(__printf__, 2, 3)));
+static noinline __maybe_unused void http_json_ok_kv(struct tcp_slot *s, const char *fmt, ...)
+{
+	static char kbuf[2560];
+	va_list ap;
+	int n = 11;
+
+	memcpy(kbuf, "{\"ok\":true,", 11);
+	va_start(ap, fmt);
+	n += vsnprintf(kbuf + 11, sizeof(kbuf) - 14U, fmt, ap);
+	va_end(ap);
+	if (n < 11)
+		n = 11;
+	if ((size_t)n > sizeof(kbuf) - 3U)
+		n = (int)(sizeof(kbuf) - 3U);
+	kbuf[n++] = '}';
+	kbuf[n++] = '\n';
+	kbuf[n] = '\0';
+	http_queue_json(s, "200 OK", kbuf);
+}
+
+static noinline __maybe_unused void http_json_async_ok(struct tcp_slot *s, const char *mode, const char *target)
+{
+	http_json_ok_kv(s, "\"async\":true,\"job_id\":%u,\"mode\":\"%s\",\"target\":\"%s\",\"total_blks\":%u",
+			g_flash_job.job_id, mode, target, g_flash_job.total_blks);
 }
 
 static bool cli_subcmd_blocked(const char *cmd, const char **reason_out,
@@ -1862,64 +1890,60 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 
 	/* 1b. GET /flash-status (pure-RAM async flash progress, safe during active write) */
 	if (route_is(is_get, path, "/flash-status")) {
-		if (g_flash_job.active) {
-			const char *st_lbl = (g_flash_job.stage_idx < g_flash_job.stage_cnt) ?
-					     g_flash_job.stages[g_flash_job.stage_idx].label : "flash";
-			u32 pct = g_flash_job.total_blks ?
-				  min_t(u32, 99U, (u32)(((u64)g_flash_job.done_blks * 100U) /
-							g_flash_job.total_blks)) : 0U;
-			ulong ms = get_timer(g_flash_job.start_ms);
+		const char *st_lbl = (g_flash_job.stage_idx < g_flash_job.stage_cnt) ?
+				     g_flash_job.stages[g_flash_job.stage_idx].label : "flash";
+		int pos;
 
-			http_json_okf(s, "{\"ok\":true,\"active\":true,\"state\":\"running\","
-				      "\"job_id\":%u,\"mode\":\"%s\",\"target\":\"%s\","
-				      "\"stage\":\"%s\",\"done_blks\":%u,\"total_blks\":%u,"
-				      "\"pct\":%u,\"ms\":%lu}\n",
-				      g_flash_job.job_id, g_flash_job.mode, g_flash_job.target,
-				      st_lbl, g_flash_job.done_blks, g_flash_job.total_blks,
-				      pct, ms);
-			return;
-		}
-		if (!g_flash_job.has_result) {
+		if (!g_flash_job.active && !g_flash_job.has_result) {
 			http_queue_json(s, "200 OK", "{\"ok\":true,\"active\":false,\"state\":\"idle\"}\n");
 			return;
 		}
-		if (!g_flash_job.ok) {
-			const char *st_lbl = (g_flash_job.stage_idx < g_flash_job.stage_cnt) ?
-					     g_flash_job.stages[g_flash_job.stage_idx].label : "flash";
-			http_json_okf(s, "{\"ok\":false,\"active\":false,\"state\":\"error\","
-				      "\"job_id\":%u,\"mode\":\"%s\",\"target\":\"%s\","
-				      "\"stage\":\"%s\",\"err\":%d,\"error\":\"%s\",\"ms\":%lu}\n",
-				      g_flash_job.job_id, g_flash_job.mode, g_flash_job.target,
-				      st_lbl, g_flash_job.err,
-				      g_flash_job.err_msg[0] ? g_flash_job.err_msg : "flash_failed",
-				      g_flash_job.elapsed_ms);
-			return;
-		}
-		if (g_flash_job.is_erase) {
-			http_json_okf(s, "{\"ok\":true,\"active\":false,\"state\":\"done\","
-				      "\"job_id\":%u,\"target\":\"%s\",\"off\":\"0x%08x\","
-				      "\"len\":%u,\"ms\":%lu,\"pct\":100}\n",
-				      g_flash_job.job_id, g_flash_job.target,
-				      g_flash_job.erase_off, g_flash_job.erase_len,
-				      g_flash_job.elapsed_ms);
+		pos = snprintf(out, sizeof(out),
+			       "{\"ok\":%s,\"active\":%s,\"state\":\"%s\",\"job_id\":%u,",
+			       jb(g_flash_job.active || g_flash_job.ok),
+			       jb(g_flash_job.active),
+			       g_flash_job.active ? "running" : (g_flash_job.ok ? "done" : "error"),
+			       g_flash_job.job_id);
+		if (g_flash_job.active) {
+			u32 pct = g_flash_job.total_blks ?
+				  min_t(u32, 99U, (u32)(((u64)g_flash_job.done_blks * 100U) /
+							g_flash_job.total_blks)) : 0U;
+			snprintf(out + pos, sizeof(out) - pos,
+				 "\"mode\":\"%s\",\"target\":\"%s\",\"stage\":\"%s\","
+				 "\"done_blks\":%u,\"total_blks\":%u,\"pct\":%u,\"ms\":%lu}\n",
+				 g_flash_job.mode, g_flash_job.target, st_lbl,
+				 g_flash_job.done_blks, g_flash_job.total_blks,
+				 pct, get_timer(g_flash_job.start_ms));
+		} else if (!g_flash_job.ok) {
+			snprintf(out + pos, sizeof(out) - pos,
+				 "\"mode\":\"%s\",\"target\":\"%s\",\"stage\":\"%s\","
+				 "\"err\":%d,\"error\":\"%s\",\"ms\":%lu}\n",
+				 g_flash_job.mode, g_flash_job.target, st_lbl,
+				 g_flash_job.err,
+				 g_flash_job.err_msg[0] ? g_flash_job.err_msg : "flash_failed",
+				 g_flash_job.elapsed_ms);
+		} else if (g_flash_job.is_erase) {
+			snprintf(out + pos, sizeof(out) - pos,
+				 "\"target\":\"%s\",\"off\":\"0x%08x\",\"len\":%u,\"ms\":%lu,\"pct\":100}\n",
+				 g_flash_job.target, g_flash_job.erase_off,
+				 g_flash_job.erase_len, g_flash_job.elapsed_ms);
 		} else if (g_flash_job.kern_len || g_flash_job.root_len) {
-			http_json_okf(s, "{\"ok\":true,\"active\":false,\"state\":\"done\","
-				      "\"job_id\":%u,\"mode\":\"%s\",\"desc\":\"%s\","
-				      "\"reset_data\":%s,\"kernel_written\":%u,\"rootfs_written\":%u,"
-				      "\"total_ms\":%lu,\"ms\":%lu,\"sha256\":\"%s\",\"pct\":100}\n",
-				      g_flash_job.job_id, g_flash_job.mode, g_flash_job.desc,
-				      jb(g_flash_job.reset_data),
-				      g_flash_job.kern_len, g_flash_job.root_len,
-				      g_flash_job.elapsed_ms, g_flash_job.elapsed_ms,
-				      g_flash_job.sha256);
+			snprintf(out + pos, sizeof(out) - pos,
+				 "\"mode\":\"%s\",\"desc\":\"%s\",\"reset_data\":%s,"
+				 "\"kernel_written\":%u,\"rootfs_written\":%u,"
+				 "\"total_ms\":%lu,\"ms\":%lu,\"sha256\":\"%s\",\"pct\":100}\n",
+				 g_flash_job.mode, g_flash_job.desc,
+				 jb(g_flash_job.reset_data),
+				 g_flash_job.kern_len, g_flash_job.root_len,
+				 g_flash_job.elapsed_ms, g_flash_job.elapsed_ms,
+				 g_flash_job.sha256);
 		} else {
-			http_json_okf(s, "{\"ok\":true,\"active\":false,\"state\":\"done\","
-				      "\"job_id\":%u,\"target\":\"%s\",\"written\":%u,"
-				      "\"ms\":%lu,\"sha256\":\"%s\",\"pct\":100}\n",
-				      g_flash_job.job_id, g_flash_job.target,
-				      g_flash_job.written, g_flash_job.elapsed_ms,
-				      g_flash_job.sha256);
+			snprintf(out + pos, sizeof(out) - pos,
+				 "\"target\":\"%s\",\"written\":%u,\"ms\":%lu,\"sha256\":\"%s\",\"pct\":100}\n",
+				 g_flash_job.target, g_flash_job.written,
+				 g_flash_job.elapsed_ms, g_flash_job.sha256);
 		}
+		http_queue_json(s, "200 OK", out);
 		return;
 	}
 
@@ -2975,9 +2999,9 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 				return;
 			}
 			oplog_add("FLASH", "SR1010-MKFW slot1 (%u B, %lu ms)", g_up.kern_len, get_timer(t0));
-			http_json_okf(s, "{\"ok\":true,\"mode\":\"SR1010-MKFW\",\"desc\":\"%s\",\"reset_data\":false,"
-				      "\"kernel_written\":%u,\"rootfs_written\":0,\"total_ms\":%lu,\"sha256\":\"%s\"}\n",
-				      g_up.desc, g_up.kern_len, get_timer(t0), g_up.sha256_hex);
+			http_json_ok_kv(s, "\"mode\":\"SR1010-MKFW\",\"desc\":\"%s\",\"reset_data\":false,"
+					"\"kernel_written\":%u,\"rootfs_written\":0,\"total_ms\":%lu,\"sha256\":\"%s\"",
+					g_up.desc, g_up.kern_len, get_timer(t0), g_up.sha256_hex);
 			return;
 		}
 #endif
@@ -2989,9 +3013,7 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 			return;
 		}
 		if (is_async) {
-			http_json_okf(s, "{\"ok\":true,\"async\":true,\"job_id\":%u,\"mode\":\"%s\","
-				      "\"target\":\"combo\",\"total_blks\":%u}\n",
-				      g_flash_job.job_id, g_flash_job.mode, g_flash_job.total_blks);
+			http_json_async_ok(s, g_flash_job.mode, "combo");
 			return;
 		}
 		ret = flash_job_run_sync();
@@ -2999,10 +3021,10 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 			http_json_fail(s, 500, ret, "flash_combo_failed");
 			return;
 		}
-		http_json_okf(s, "{\"ok\":true,\"mode\":\"%s\",\"desc\":\"%s\",\"reset_data\":%s,"
-			      "\"kernel_written\":%u,\"rootfs_written\":%u,\"total_ms\":%lu,\"sha256\":\"%s\"}\n",
-			      g_up.format, g_up.desc, jb(rst),
-			      g_up.kern_len, g_up.root_len, g_flash_job.elapsed_ms, g_up.sha256_hex);
+		http_json_ok_kv(s, "\"mode\":\"%s\",\"desc\":\"%s\",\"reset_data\":%s,"
+				"\"kernel_written\":%u,\"rootfs_written\":%u,\"total_ms\":%lu,\"sha256\":\"%s\"",
+				g_up.format, g_up.desc, jb(rst),
+				g_up.kern_len, g_up.root_len, g_flash_job.elapsed_ms, g_up.sha256_hex);
 		return;
 	}
 
@@ -3101,9 +3123,7 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 			return;
 		}
 		if (is_async) {
-			http_json_okf(s, "{\"ok\":true,\"async\":true,\"job_id\":%u,\"mode\":\"PARTITION\","
-				      "\"target\":\"%s\",\"total_blks\":%u}\n",
-				      g_flash_job.job_id, tgt, g_flash_job.total_blks);
+			http_json_async_ok(s, "PARTITION", tgt);
 			return;
 		}
 		ret = flash_job_run_sync();
@@ -3112,8 +3132,8 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 					  "{\"ok\":false,\"target\":\"%s\",\"err\":%d}\n", tgt, ret);
 			return;
 		}
-		http_json_okf(s, "{\"ok\":true,\"target\":\"%s\",\"written\":%u,\"ms\":%lu,\"sha256\":\"%s\"}\n",
-			      tgt, g_up.size, g_flash_job.elapsed_ms, g_up.sha256_hex);
+		http_json_ok_kv(s, "\"target\":\"%s\",\"written\":%u,\"ms\":%lu,\"sha256\":\"%s\"",
+				tgt, g_up.size, g_flash_job.elapsed_ms, g_up.sha256_hex);
 		return;
 	}
 
@@ -3149,24 +3169,20 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
 		st->tail_clean = true;
 		ret = flash_job_prevalidate_and_start();
 		if (ret) {
-			http_json_statusf(s, "500 Internal Server Error",
-					  "{\"ok\":false,\"error\":\"erase_failed\",\"err\":%d}\n", ret);
+			http_json_fail(s, 500, ret, "erase_failed");
 			return;
 		}
 		if (is_async) {
-			http_json_okf(s, "{\"ok\":true,\"async\":true,\"job_id\":%u,\"mode\":\"ERASE\","
-				      "\"target\":\"%s\",\"total_blks\":%u}\n",
-				      g_flash_job.job_id, tgt, g_flash_job.total_blks);
+			http_json_async_ok(s, "ERASE", tgt);
 			return;
 		}
 		ret = flash_job_run_sync();
 		if (ret) {
-			http_json_statusf(s, "500 Internal Server Error",
-					  "{\"ok\":false,\"error\":\"erase_failed\",\"err\":%d}\n", ret);
+			http_json_fail(s, 500, ret, "erase_failed");
 			return;
 		}
-		http_json_okf(s, "{\"ok\":true,\"target\":\"%s\",\"off\":\"0x%08x\",\"len\":%u,\"ms\":%lu}\n",
-			      tgt, o, sz, g_flash_job.elapsed_ms);
+		http_json_ok_kv(s, "\"target\":\"%s\",\"off\":\"0x%08x\",\"len\":%u,\"ms\":%lu",
+				tgt, o, sz, g_flash_job.elapsed_ms);
 		return;
 	}
 
