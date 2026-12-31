@@ -27,7 +27,6 @@ env:
 
 jobs:
   generate:
-    if: github.event_name != 'push' || !contains(github.event.head_commit.message, '[skip ci]')
     name: Regenerate board profiles from ZWRT DTS
     runs-on: ubuntu-latest
     outputs:
@@ -93,7 +92,6 @@ jobs:
           fi
 
   prepare:
-    if: github.event_name != 'push' || !contains(github.event.head_commit.message, '[skip ci]')
     name: Resolve target matrix
     needs: generate
     runs-on: ubuntu-latest
@@ -134,7 +132,6 @@ jobs:
           PY
 
   build:
-    if: github.event_name != 'push' || !contains(github.event.head_commit.message, '[skip ci]')
     name: ${{ matrix.target }}
     needs: [generate, prepare]
     runs-on: ubuntu-latest
@@ -200,7 +197,6 @@ jobs:
           retention-days: 30
 
   package:
-    if: github.event_name != 'push' || !contains(github.event.head_commit.message, '[skip ci]')
     name: Package all artifacts
     needs: [generate, prepare, build]
     if: always() && needs.prepare.result == 'success'
