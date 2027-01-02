@@ -193,24 +193,6 @@ static const struct layout_profile PROF_2M_TAIL = {
 	.cfg_pool_size = 0U,
 };
 
-/*
- * 1 MiB mtd0 bootloader (ZTE ZXSLC SR1010 / SR1010-Max):
- *   0x000000..0x040000 (256 KiB): Stage-1 SPL ("132s" @ +0x10, external Stage-2 in slot1/2)
- *   0x040000..0x080000 (256 KiB): single ZWRT U-Boot slot (strictly below saveenv range)
- *   0x080000..0x100000 (512 KiB): stock Env erase range (CONFIG_ENV_SIZE=128K, RANGE=512K)
- */
-static const struct layout_profile PROF_1M_SR1010 = {
-	.name = "1m-sr1010",
-	.part_size = 0x100000U,
-	.slot_a = 0x040000U,
-	.guard1 = 0x040000U,
-	.slot_b = 0x040000U,
-	.guard2 = 0x080000U,
-	.env_scan_min = 0x080000U,
-	.cfg_pool_off = 0U,
-	.cfg_pool_size = 0U,
-};
-
 struct env_kv {
 	char *key;
 	char *val;
@@ -1257,11 +1239,9 @@ static int audit_boot_image(const uint8_t *img, uint32_t img_size,
 			a->prof = &PROF_3M_G7716V6;
 	} else if (img_size == 0x200000U) {
 		a->prof = &PROF_2M;
-	} else if (img_size == 0x100000U) {
-		a->prof = &PROF_1M_SR1010;
 	} else {
 		fprintf(stderr, "FAIL-CLOSED: Unsupported boot partition size 0x%x "
-				"(expected 1 MiB, 2 MiB or 3 MiB)\n", img_size);
+				"(expected 2 MiB or 3 MiB)\n", img_size);
 		return -EINVAL;
 	}
 
@@ -1322,9 +1302,8 @@ static int audit_boot_image(const uint8_t *img, uint32_t img_size,
 		return -EINVAL;
 	}
 
-	/* Cross-SoC mismatch guard (132s vs 133s; SR1010 ZX279133 uses '132s' in 1 MiB mtd0) */
-	if (strcmp(ZWRT_INST_SOC, "zx279133") == 0 && strcmp(a->s1_magic, "132s") == 0 &&
-	    !(a->prof == &PROF_1M_SR1010 && strcmp(ZWRT_INST_BOARD, "sr1010") == 0)) {
+	/* Cross-SoC mismatch guard (132s vs 133s) */
+	if (strcmp(ZWRT_INST_SOC, "zx279133") == 0 && strcmp(a->s1_magic, "132s") == 0) {
 		fprintf(stderr, "FAIL-CLOSED: SoC mismatch! Flash Stage-1 is '132s' (ZX279132) "
 				"but installer payload is for ZX279133!\n");
 		free_audit_env(a);
@@ -1349,11 +1328,6 @@ static int audit_boot_image(const uint8_t *img, uint32_t img_size,
 		a->s2_magic[4] = '\0';
 		a->s2_len = rd_le32(img + a->s2_off + 0x14);
 		a->s2_end = a->s2_off + 0x200U + a->s2_len;
-	} else if (a->prof == &PROF_1M_SR1010) {
-		a->s2_off = 0U;
-		memcpy(a->s2_magic, "ext2", 5);
-		a->s2_len = a->s1_len;
-		a->s2_end = a->s1_len;
 	} else if (a->prof->part_size == 0x200000U) {
 		a->s2_off = 0x20000U;
 		memcpy(a->s2_magic, "raw2", 5);
@@ -1415,11 +1389,7 @@ static int audit_boot_image(const uint8_t *img, uint32_t img_size,
 				     "start application at address", 28) ||
 			mem_contains(img + a->s2_off, slot_a - a->s2_off,
 				     "\0go\0", 4);
-	if (a->prof == &PROF_1M_SR1010) {
-		/* SR1010 external Stage-2 U-Boot 2021.01 omits `go`; chainload via `bootm go` */
-		a->has_go_cmd = false;
-		a->use_bootm_go = !opt->force_go_cmd;
-	} else if (opt->force_bootm_go)
+	if (opt->force_bootm_go)
 		a->use_bootm_go = true;
 	else if (opt->force_go_cmd)
 		a->use_bootm_go = false;
@@ -1526,8 +1496,7 @@ static void detect_boot_mtd_part_name(const struct boot_audit *a, char out[32])
 		}
 	}
 	snprintf(out, 32, "%s",
-		 (a->prof->part_size == 0x300000U) ? "u-boot" :
-		 (a->prof->part_size == 0x100000U) ? "bootloader" : "boot");
+		 (a->prof->part_size == 0x300000U) ? "u-boot" : "boot");
 }
 
 static int append_kv(uint8_t *payload, size_t max_len, size_t *pos,
@@ -1561,19 +1530,10 @@ static int build_chainload_env(const struct boot_audit *a, const struct cli_opts
 	const char *mtdids = find_env_val(a, "mtdids");
 	const char *verinfo = find_env_val(a, "versioninfo");
 	const char *to_save_orig = NULL;
-	char orig_stripped[256];
 	if (saved_orig && saved_orig[0]) {
 		to_save_orig = saved_orig;
 	} else if (orig_bootcmd && strncmp(orig_bootcmd, "run ub_boot;", 12) != 0) {
-		const char *sr_hook = strstr(orig_bootcmd, " run ub_boot;");
-		if (a->prof == &PROF_1M_SR1010 && sr_hook &&
-		    (size_t)(sr_hook - orig_bootcmd) < sizeof(orig_stripped)) {
-			memcpy(orig_stripped, orig_bootcmd, (size_t)(sr_hook - orig_bootcmd));
-			orig_stripped[sr_hook - orig_bootcmd] = '\0';
-			to_save_orig = orig_stripped;
-		} else {
-			to_save_orig = orig_bootcmd;
-		}
+		to_save_orig = orig_bootcmd;
 	}
 
 	const char *to_save_delay = NULL;
@@ -1586,8 +1546,8 @@ static int build_chainload_env(const struct boot_audit *a, const struct cli_opts
 			  (mtdids && strstr(mtdids, "spi-nand") != NULL) ||
 			  (verinfo && strstr(verinfo, "V3.") != NULL);
 
-	/* Tail-slot 2m (HX5-9saLite) and 1m SR1010 chainload through `nand read`. */
-	if (a->prof == &PROF_2M_TAIL || a->prof == &PROF_1M_SR1010)
+	/* Tail-slot 2m (HX5-9saLite) chainloads through `nand read`. */
+	if (a->prof == &PROF_2M_TAIL)
 		prefer_mtd = false;
 
 	char mtd_part[32];
@@ -1663,18 +1623,7 @@ static int build_chainload_env(const struct boot_audit *a, const struct cli_opts
 			 "dcache flush; icache flush; go 81000000 wps; bootm go wps");
 	}
 
-	if (a->prof == &PROF_1M_SR1010) {
-		/* SR1010 Stage-2 do_settings() checks strncmp(bootcmd, expected_prefix) and
-		 * do_cspstart() strips the final ';' before appending ` serial=open pcie_pme=nomsi;`.
-		 * Preserving the stock prefix avoids saveenv overwrite; trailing setenv cleanly
-		 * restores full stock bootargs if `run ub_boot` ever falls back.
-		 */
-		const char *base_cmd = (to_save_orig && to_save_orig[0] && strlen(to_save_orig) < 260) ?
-			to_save_orig :
-			"setenv bootargs console=ttyAMA0,115200n8 root=/dev/mtdblock7 ro rootfstype=squashfs  mem=$(memsize);";
-		snprintf(bootcmd_buf, sizeof(bootcmd_buf),
-			 "%s run ub_boot; setenv bootargs ${bootargs} ;", base_cmd);
-	} else if (to_save_orig && strlen(to_save_orig) < 220) {
+	if (to_save_orig && strlen(to_save_orig) < 220) {
 		snprintf(bootcmd_buf, sizeof(bootcmd_buf), "run ub_boot;%s", to_save_orig);
 	} else {
 		snprintf(bootcmd_buf, sizeof(bootcmd_buf), "run ub_boot;run nandboot;zxboot");
@@ -1727,21 +1676,14 @@ static int build_uninstall_env(const struct boot_audit *a, uint8_t *out_env)
 	const char *orig = find_env_val(a, "ub_orig_bootcmd");
 	const char *cur = find_env_val(a, "bootcmd");
 	const char *orig_delay = find_env_val(a, "ub_orig_bootdelay");
-	char sr_restored[256];
-	const char *sr_hook = cur ? strstr(cur, " run ub_boot;") : NULL;
 	bool had_prefixed_bootcmd = (orig && orig[0]) ||
-				    (cur && strncmp(cur, "run ub_boot;", 12) == 0) ||
-				    (sr_hook != NULL);
+				    (cur && strncmp(cur, "run ub_boot;", 12) == 0);
 	const char *restored = "run nandboot;zxboot";
 	if (orig && orig[0])
 		restored = orig;
 	else if (cur && strncmp(cur, "run ub_boot;", 12) == 0 && cur[12] != '\0')
 		restored = cur + 12;
-	else if (sr_hook && (size_t)(sr_hook - cur) < sizeof(sr_restored)) {
-		memcpy(sr_restored, cur, (size_t)(sr_hook - cur));
-		sr_restored[sr_hook - cur] = '\0';
-		restored = sr_restored;
-	} else if (cur && cur[0])
+	else if (cur && cur[0])
 		restored = cur;
 
 	size_t pos = 0;
@@ -1898,7 +1840,7 @@ static int discover_mtd_device(const struct cli_opts *opt, struct mtd_target *t)
 			if (sscanf(line, "%31[^:]: %x %x \"%63[^\"]\"",
 				   dev, &sz, &esz, name) == 4) {
 				if (is_boot_part_name(name) &&
-				    (sz == 0x100000U || sz == 0x200000U || sz == 0x300000U) &&
+				    (sz == 0x200000U || sz == 0x300000U) &&
 				    (esz == ERASE_BLK_SIZE || esz == ERASE_BLK_SIZE_4K)) {
 					snprintf(t->dev_path, sizeof(t->dev_path), "/dev/%s", dev);
 					snprintf(t->part_name, sizeof(t->part_name), "%s", name);
@@ -1934,7 +1876,7 @@ static int discover_mtd_device(const struct cli_opts *opt, struct mtd_target *t)
 	t->flags = mi.flags;
 	t->writable = (mi.flags & MTD_WRITEABLE) != 0;
 
-	if ((t->size != 0x100000U && t->size != 0x200000U && t->size != 0x300000U) ||
+	if ((t->size != 0x200000U && t->size != 0x300000U) ||
 	    (t->erasesize != ERASE_BLK_SIZE && t->erasesize != ERASE_BLK_SIZE_4K) ||
 	    t->writesize == 0 || (t->erasesize % t->writesize) != 0) {
 		fprintf(stderr, "FAIL-CLOSED: Unexpected MTD geometry on %s "

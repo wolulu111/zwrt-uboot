@@ -21,11 +21,11 @@ config ZWRT_WEB_RECOVERY
 
 config ZTE_ZX27913X_DENALI_NAND
 	bool "Compile Denali parallel NAND fallback driver (ZX279133/ZX279131)"
-	default y if !ZWRT_BOARD_SR1010
+	default y
 	help
 	  Enables runtime Denali parallel-NAND controller support for ZX279133
 	  and ZX279131 boards. Disable on pure SPI-NAND targets with tight
-	  256 KiB single-slot budgets (such as ZXSLC SR1010).
+	  256 KiB single-slot budgets.
 
 config ZTE_ZX27913X_SPIFC_NAND
 	bool "Compile SPIFC SPI-NAND controller driver"

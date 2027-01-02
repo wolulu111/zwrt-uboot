@@ -24,7 +24,6 @@
    | `2m-512k-early` | 2 MiB | `0x100000` | `0x140000` | 禁用 | `0x180000` (512 KiB) | Stage-2 止于 `0x100000` 前 + 512 KiB Env（如 CMCC FXM6000 V6F4.AA1.03） |
    | `2m-tail` | 2 MiB | `0x140000` (单尾槽) | `0x140000` (别名) | 禁用 | `0x180000` (512 KiB) | Stage-2 越过 `0x100000`（如 CMDC HX5-9saLite） |
    | `2m` | 2 MiB | `0x100000` | `0x140000` | `0x1a0000` (384 KiB) | `0x180000` (128 KiB) | SK-D847N / SK-D849L 等 2 MiB + 128 KiB Env 机型 |
-   | `1m-sr1010` | 1 MiB (`mtd0`) | `0x040000` (单槽) | `0x040000` (别名) | 禁用 | `0x080000` (128 KiB) | ZXSLC SR1010（Stage-2 位于 `firmware-slot1/2`） |
 
 3. **原厂 Env 完整保留 + 保底自动回退（含 `bootzpon` 机型自动无感冷启）**
    - 自动扫描原厂 Env CRC32，**100% 原样保留 MAC、SN、`mtdparts` 等全部原厂变量**。

@@ -159,13 +159,6 @@ static u32 g_slot_unlock_min_page;
 static u32 g_slot_unlock_max_page;
 static u32 g_bm_unlock_min_page;
 static u32 g_bm_unlock_max_page;
-#if BOARD_SR1010_AES_FIT
-static bool g_stage2_unlock;
-void zx_spifc_set_stage2_unlock(bool en)
-{
-	g_stage2_unlock = en;
-}
-#endif
 #if ZWRT_USE_MTD1_CFG_POOL && !IS_ENABLED(CONFIG_ZWRT_PROBE_EDITION)
 static bool g_cfg_pool_unlock;
 #endif
@@ -469,11 +462,7 @@ noinline bool zx_spifc_range_is_writable(u32 flash_off, u32 len)
 	    len > (fence_end - flash_off))
 		return false;
 #if BOARD_RO_HOLE_END > BOARD_RO_HOLE_START
-	if (
-#if BOARD_SR1010_AES_FIT
-	    !g_stage2_unlock &&
-#endif
-	    !(flash_off + len <= BOARD_RO_HOLE_START || flash_off >= BOARD_RO_HOLE_END))
+	if (!(flash_off + len <= BOARD_RO_HOLE_START || flash_off >= BOARD_RO_HOLE_END))
 		return false;
 #endif
 	if (zx_range_hits_ro_part(flash_off, len))
@@ -489,9 +478,6 @@ bool zx_nand_page_is_fenced_writable(u32 addr)
 	return false;
 #else
 	bool in_ro_hole = ((BOARD_RO_HOLE_END > BOARD_RO_HOLE_START) &&
-#if BOARD_SR1010_AES_FIT
-			   !g_stage2_unlock &&
-#endif
 			   (addr >= (BOARD_RO_HOLE_START / SPINAND_PAGE_SIZE)) &&
 			   (addr < (BOARD_RO_HOLE_END / SPINAND_PAGE_SIZE))) ||
 			  zx_range_hits_ro_part(addr * SPINAND_PAGE_SIZE, SPINAND_PAGE_SIZE);
@@ -524,8 +510,7 @@ bool zx_nand_page_is_fenced_writable(u32 addr)
 
 #if ZX_HAS_SPIFC_DRIVER
 /*
- * Lowest-level SPI transaction engine + permanent hardware fence gate
- * Reconstructed 1:1 from reference @ 0x81008420..0x81008764
+ * Low-level SPI-NAND controller transfer engine with permanent write-fence gate.
  */
 static noinline int sfc_xfer(u8 opcode, u8 addr_len, u32 addr, bool dummy,
 		    u8 *rx_buf, const u8 *tx_buf, u32 data_len)
@@ -2533,9 +2518,9 @@ noinline int zx_nand_ubi_wrap_ctx_step(struct zx_ubi_wrap_ctx *ctx)
 	}
 
 	/*
-	 * Exact reference @ 0x8100c48c..0x8100c540 trailing PEB sanitizer:
-	 * Keep already-erased 0xFF PEBs untouched (preserving wear history & NOP=1),
-	 * and erase only dirty PEBs to clean 0xFF so Linux UBI assigns mean_ec.
+	 * Trailing PEB sanitizer: keep already-erased 0xFF PEBs untouched
+	 * (preserving wear history & NOP=1), and erase only dirty PEBs to
+	 * clean 0xFF so Linux UBI assigns mean_ec cleanly.
 	 */
 	{
 		u32 scanned = 0, erased = 0;
@@ -3484,28 +3469,6 @@ static bool zx_verify_live_mtd1_slots_safe(u8 *pg_buf, u8 slot_mask, u8 *damaged
 		}
 	}
 #endif
-#if BOARD_MTD1_SIZE == 0x00100000U
-	/* 1 MiB mtd0 (SR1010): Stage-1 SPL @ 0x0..0x40000 ("132s" @ +0x10), Stage-2 lives in
-	 * firmware-slot1/2 (0x600000 / 0x2f00000), single ZWRT slot @ 0x40000..0x80000, stock Env
-	 * range @ 0x80000..0x100000. Verify Stage-1 header fits strictly below slot_a (0x40000).
-	 */
-	if (zx_spifc_block_is_bad(0) ||
-	    zx_spifc_read_page_raw(0, pg_buf, 0, SPINAND_PAGE_SIZE, &ecc) || ecc == 2) {
-		printf("zwrt_slot: 1M Stage-1 read err (ecc=%u)\n", ecc);
-		return false;
-	}
-	if (!memcmp(pg_buf + 0x10, "132s", 4) || !memcmp(pg_buf + 0x10, "133s", 4)) {
-		s2_off = 0U;
-		s2_len = le32_to_cpup((const __le32 *)(pg_buf + 0x14));
-		s2_end = 0x200U + s2_len;
-	}
-	if (!s2_len || s2_len > slot_a || s2_end > slot_a) {
-		printf("zwrt_slot: 1M S1 bounds bad (len=0x%x slotA=0x%x)\n", s2_len, slot_a);
-		return false;
-	}
-	(void)guard_offs;
-	(void)cfg_off;
-#else
 	if (!s2_off || !s2_len || s2_len > slot_a || s2_end > slot_a) {
 		printf("zwrt_slot: S2 bounds bad (off=0x%x len=0x%x slotA=0x%x)\n",
 		       s2_off, s2_len, slot_a);
@@ -3533,7 +3496,6 @@ static bool zx_verify_live_mtd1_slots_safe(u8 *pg_buf, u8 slot_mask, u8 *damaged
 			}
 		}
 	}
-#endif
 	{
 		enum { SLOT_VIRGIN = 0, SLOT_VALID = 1, SLOT_DAMAGED = 2 };
 		const bool is_dual = (slot_offs[1] != slot_offs[0]);

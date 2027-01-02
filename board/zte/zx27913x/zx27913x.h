@@ -92,21 +92,6 @@ static inline bool zx_mtd1_tail_slot_active(void) { return zx_mtd1_layout()->tai
 #define UBOOT_STOCK_ENV_SIZE     (zx_mtd1_layout()->env_size)
 #define ZWRT_CFG_POOL_OFF        (zx_mtd1_layout()->cfg_off)
 #define ZWRT_CFG_POOL_SIZE       (zx_mtd1_layout()->cfg_size)
-#elif BOARD_MTD1_SIZE == 0x00100000U
-/*
- * 1 MiB mtd0 bootloader (e.g. ZXSLC SR1010):
- *   0x000000..0x040000 (256 KiB): Stage-1 SPL (RO)
- *   0x040000..0x080000 (256 KiB): single-slot ZWRT U-Boot .uimg (disjoint from saveenv)
- *   0x080000..0x100000 (512 KiB): stock Env erase range (offset=0x80000, length=0x80000)
- * Stage-2 U-Boot (1.5 MiB) lives at the head of firmware-slot1/2 (0x600000 / 0x2f00000).
- */
-#define UBOOT_SLOT_A_OFF         0x00040000U
-#define UBOOT_SLOT_B_OFF         0x00040000U
-#define UBOOT_SLOT_SIZE          0x00040000U
-#define UBOOT_STOCK_ENV_OFF      0x00080000U
-#define UBOOT_STOCK_ENV_SIZE     0x00080000U
-#define ZWRT_CFG_POOL_OFF        0x00000000U
-#define ZWRT_CFG_POOL_SIZE       0x00000000U
 #elif BOARD_NAND_PAGE_SIZE == 4096U
 /* 3 MiB u-boot partition on 4 KiB-page / 256 KiB-PEB SPI-NAND (e.g. G100):
  * PEB 7 (0x1c0000) Slot A, PEB 8 (0x200000) Slot B, PEB 10 (0x280000) 256K stock Env,
@@ -309,26 +294,10 @@ u32  zx_spifc_bbt_guard_off(void);
 bool zx_spifc_range_is_writable(u32 flash_off, u32 len);
 bool zx_nand_page_is_fenced_writable(u32 page);
 void zx_spifc_set_bootmeta_unlock(bool en);
-/* Optional SR1010 external Stage-2 RO protection & AES-128-ECB FIT boot */
-#ifndef BOARD_SR1010_AES_FIT
-#define BOARD_SR1010_AES_FIT     0
-#endif
 #ifndef BOARD_USES_PON_SERDES
 #define BOARD_USES_PON_SERDES    0
 #endif
 #define ZX_PON_SERDES_BASE       0x16000000UL
-#ifndef BOARD_STAGE2_SKIP_BYTES
-#define BOARD_STAGE2_SKIP_BYTES  0U
-#endif
-#ifndef BOARD_STAGE2_SLOT1_OFF
-#define BOARD_STAGE2_SLOT1_OFF   0U
-#endif
-#ifndef BOARD_STAGE2_SLOT2_OFF
-#define BOARD_STAGE2_SLOT2_OFF   0U
-#endif
-#if BOARD_SR1010_AES_FIT
-void zx_spifc_set_stage2_unlock(bool en);
-#endif
 #define ZX_HAS_DENALI_DRIVER     (!BOARD_IS_ZX279132 && IS_ENABLED(CONFIG_ZTE_ZX27913X_DENALI_NAND))
 #define ZX_HAS_SPIFC_DRIVER      IS_ENABLED(CONFIG_ZTE_ZX27913X_SPIFC_NAND)
 

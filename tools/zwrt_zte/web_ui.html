@@ -37,11 +37,12 @@ table{width:100%;border-collapse:collapse;font-size:13px}th,td{padding:7px 8px;b
 .bar{height:8px;background:var(--bg);border-radius:99px;overflow:hidden;border:1px solid var(--bd)}.bar>i{display:block;height:100%;background:var(--pri);transition:width .2s}
 .bar.ind>i{width:40%!important;animation:ind 1.1s infinite ease-in-out}
 @keyframes ind{0%{transform:translateX(-110%)}100%{transform:translateX(260%)}}
-.toast{position:fixed;top:16px;right:16px;z-index:90;max-width:min(420px,calc(100vw - 32px));padding:11px 14px;border-radius:10px;font-size:13px;border:1px solid var(--bd);background:var(--card);box-shadow:0 8px 24px rgba(0,0,0,.18);display:none;cursor:pointer}
-.toast.on{display:block}.toast.ok{border-color:var(--ok);color:var(--ok)}.toast.err{border-color:var(--err);color:var(--err)}.toast.warn{border-color:var(--warn);color:var(--warn)}
 .modal{position:fixed;inset:0;z-index:100;background:rgba(15,23,42,.45);display:flex;align-items:center;justify-content:center;padding:16px}
 .modal-box{width:min(440px,100%);background:var(--card);border:1px solid var(--bd);border-radius:14px;padding:18px 20px;box-shadow:0 16px 40px rgba(0,0,0,.28)}
 .modal-box h2{margin:0 0 10px;font-size:15px;display:flex;align-items:center;justify-content:space-between;gap:8px}
+.modal-box.ok .bar>i{background:var(--ok)}.modal-box.ok #job-pct{color:var(--ok);font-weight:600}
+.modal-box.err .bar>i{background:var(--err)}.modal-box.err #job-pct{color:var(--err);font-weight:600}
+.modal-box.warn .bar>i{background:var(--warn)}.modal-box.warn #job-pct{color:var(--warn);font-weight:600}
 pre.term{background:var(--code);color:var(--ctx);padding:10px 12px;border-radius:9px;overflow:auto;max-height:280px;margin:8px 0;font:12px/1.45 monospace;white-space:pre-wrap;word-break:break-all}
 .chips{display:flex;flex-wrap:wrap;gap:6px}.chip{font-size:12px;padding:3px 9px;border-radius:99px;background:var(--bg);border:1px solid var(--bd);cursor:pointer}.chip:hover{border-color:var(--pri);color:var(--pri)}
 details summary{cursor:pointer;font-weight:600;color:var(--mut);user-select:none}
@@ -61,15 +62,13 @@ details summary{cursor:pointer;font-weight:600;color:var(--mut);user-select:none
     </div>
   </header>
 
-  <div id="msg" class="toast" onclick="this.className='toast'"></div>
-
-  <div id="job-modal" class="modal hide">
+  <div id="job-modal" class="modal hide" onclick="if(event.target===this&&modalClosable)closeModal()">
     <div class="modal-box">
       <h2><span id="job-title">正在处理...</span><span class="mono" id="job-pct"></span></h2>
       <div id="job-bar-wrap" class="bar"><i id="job-bar" style="width:0%"></i></div>
       <div class="meta" id="job-sub" style="margin-top:8px"></div>
       <div class="row" style="margin-top:12px;justify-content:flex-end">
-        <button id="job-close" class="hide" onclick="closeModal()">关闭</button>
+        <button id="job-close" class="hide" onclick="closeModal()">确定</button>
       </div>
     </div>
   </div>
@@ -85,7 +84,7 @@ details summary{cursor:pointer;font-weight:600;color:var(--mut);user-select:none
   <!-- Tab 1: 固件与引导 -->
   <section id="pane-fw" class="pane on">
     <div class="card">
-      <h2>上传镜像文件 <span class="meta">支持 sysupgrade / factory-ubi / FIT / SR1010固件 / U-Boot .uimg</span></h2>
+      <h2>上传镜像文件 <span class="meta">支持 sysupgrade / factory-ubi / FIT / U-Boot .uimg</span></h2>
       <div id="drop" class="drop" onclick="$('f-in').click()">
         <input id="f-in" type="file" class="hide" onchange="uploadFile(this.files[0])">
         <div style="font-weight:600">点击选择或拖拽镜像文件</div>
@@ -315,19 +314,59 @@ details summary{cursor:pointer;font-weight:600;color:var(--mut);user-select:none
 
 <script>
 const $=id=>document.getElementById(id);
-let ST=null,FL=null,logSeq=0,jobTimer=null,loaded={stor:0,net:0};
+let ST=null,FL=null,logSeq=0,jobTimer=null,loaded={stor:0,net:0},modalClosable=false;
 const fmtB=n=>n>=1048576?(n/1048576).toFixed(2)+' MiB':n>=1024?(n/1024).toFixed(1)+' KiB':n+' B';
 const hex=n=>'0x'+Number(n||0).toString(16);
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-function notice(t,cls='ok'){const m=$('msg');m.textContent=t;m.className='toast on '+cls;clearTimeout(m._t);m._t=setTimeout(()=>m.className='toast',cls==='err'?8000:5000)}
-function openModal(title,sub='',pct=null,closable=false){
-  $('job-modal').classList.remove('hide');
+function openModal(title,sub='',pct=null,closable=false,cls=''){
+  modalClosable=!!closable;
+  const m=$('job-modal'),b=m.firstElementChild,btn=$('job-close');
+  m.classList.remove('hide');
+  b.className='modal-box'+(cls?' '+cls:'');
   $('job-title').textContent=title;$('job-sub').textContent=sub;
-  $('job-close').classList.toggle('hide',!closable);
+  btn.className=(cls==='ok'?'pri':cls==='err'?'err':'')+(closable?'':' hide');
+  btn.textContent=cls==='err'?'关闭':'确定';
   if(pct===null){$('job-bar-wrap').classList.add('ind');$('job-pct').textContent='处理中'}
-  else{$('job-bar-wrap').classList.remove('ind');$('job-bar').style.width=pct+'%';$('job-pct').textContent=pct+'%'}
+  else{
+    $('job-bar-wrap').classList.remove('ind');$('job-bar').style.width=pct+'%';
+    $('job-pct').textContent=cls==='ok'?'完成':cls==='err'?'失败':cls==='warn'?'提示':(pct+'%');
+  }
 }
-function closeModal(){$('job-modal').classList.add('hide')}
+function doneModal(title,sub='',cls='ok'){openModal(title,sub,100,true,cls)}
+function closeModal(){modalClosable=false;$('job-modal').classList.add('hide')}
+function notice(t,cls='ok',title=''){
+  if(!$('job-modal').classList.contains('hide')&&!modalClosable)return;
+  doneModal(title||(cls==='err'?'操作失败':cls==='warn'?'提示':'操作完成'),t,cls);
+}
+function downloadFile(url,title,fallback='backup.bin'){
+  const x=new XMLHttpRequest();
+  openModal(title,'正在从设备读取数据...',0);
+  x.responseType='blob';
+  x.onprogress=e=>{
+    if(e.lengthComputable){
+      const p=Math.round(e.loaded*100/e.total);
+      openModal(title,`${fmtB(e.loaded)} / ${fmtB(e.total)}`,p);
+    }else openModal(title,`已接收 ${fmtB(e.loaded)}...`,null);
+  };
+  x.onload=async()=>{
+    if(x.status>=200&&x.status<300){
+      const cd=x.getResponseHeader('Content-Disposition')||'';
+      const m=cd.match(/filename="?([^";]+)"?/i);
+      const fn=(m&&m[1])||fallback;
+      const u=URL.createObjectURL(x.response);
+      const a=document.createElement('a');a.href=u;a.download=fn;a.click();
+      setTimeout(()=>URL.revokeObjectURL(u),10000);
+      doneModal('下载完成',`${fn} (${fmtB(x.response.size)})`,'ok');
+    }else{
+      let err=x.statusText||'下载失败';
+      try{const j=JSON.parse(await x.response.text());if(j.error)err=j.error}catch{}
+      doneModal('下载失败',err,'err');
+    }
+  };
+  x.onerror=()=>doneModal('下载失败','网络中断，下载失败','err');
+  x.open('GET',url);x.send();
+}
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&modalClosable)closeModal()});
 async function api(url,method='GET',body){
   const r=await fetch(url,{method,body});
   const txt=await r.text();
@@ -363,7 +402,7 @@ async function refreshAll(){
     `<b>当前内核</b><span class="mono">${esc(sa.valid?`${sa.kind} (${fmtB(sa.size)}) @ ${sa.desc}`:'未检测到可启动内核')}</span>`+
     `<b>强制进恢复</b><span>${bm.force_httpd?'已启用':'关闭'} · 失败计数 ${bm.try_count||0}/${bm.max_tries||8}</span>`;
   const rh=fl.ro_hole||{};
-  const holeTxt=(rh.end&&rh.end!=='0x00000000')?`${rh.start}..${rh.end}`+(fl.sr1010?' (SR1010 Stage-2 保护)':''):'无';
+  const holeTxt=(rh.end&&rh.end!=='0x00000000')?`${rh.start}..${rh.end}`:'无';
   $('kv-guard').innerHTML=
     `<b>恢复 IP</b><span class="mono">${esc(s.ip||'-')}</span>`+
     `<b>网口状态</b><span><span class="pill ${l1.link_up?'ok':''}">${esc(phyTxt)}</span></span>`+
@@ -374,8 +413,9 @@ async function refreshAll(){
     `<b>原厂 Env 偏移</b><span class="mono">${esc(fl.env_off||'-')} (${fmtB(fl.env_size||0)})</span>`;
   // Single-slot UI adaptation
   if(fl.single_slot){$('ub-slot').innerHTML='<option value="a">单槽更新 (Slot A)</option>'}
-  $('preset-row').classList.toggle('hide',!!fl.sr1010);
+  $('preset-row').classList.toggle('hide',!!fl.single_slot);
   $('pt-preset').value=(s.layout==='openwrt-single-ubi')?'openwrt-single-ubi':'zwrt-full';
+  $('erase-presets').classList.remove('hide');
   $('btn-ubi-wipe').classList.toggle('hide',!!s.probe_ro);
   $('btn-ubi-fmt').classList.toggle('hide',!!s.probe_ro);
   // Net & leases
@@ -416,12 +456,12 @@ function uploadFile(f){
     openModal('正在上传镜像...',`${f.name} · ${fmtB(e.loaded)} / ${fmtB(e.total)}`,p);
   };
   x.onload=()=>{
-    closeModal();$('f-in').value='';
+    $('f-in').value='';
     let j={};try{j=JSON.parse(x.responseText)}catch{}
-    if(x.status>=200&&x.status<300&&j.ok!==false){notice(`上传完成: ${f.name} (${fmtB(f.size)})`);refreshAll()}
-    else notice('上传失败: '+(j.error||x.statusText),'err');
+    if(x.status>=200&&x.status<300&&j.ok!==false){doneModal('上传完成',`${f.name} (${fmtB(f.size)})`,'ok');refreshAll()}
+    else doneModal('上传失败',j.error||x.statusText||'上传失败','err');
   };
-  x.onerror=()=>{closeModal();$('f-in').value='';notice('网络中断，上传失败','err')};
+  x.onerror=()=>{$('f-in').value='';doneModal('上传失败','网络中断，上传失败','err')};
   x.open('POST','/upload');x.send(fd);
 }
 const drop=$('drop');
@@ -435,9 +475,9 @@ async function flashCombo(){
   if(!confirm(`确认将 ${ST.last_upload.name} (${ST.last_upload.kind}) 刷入闪存？`))return;
   const rst=$('chk-rst').checked?1:0;
   const r=await api(`/flash-combo?async=1&reset_data=${rst}&confirm=${sha}`,'POST');
-  if(!r.ok)return notice('刷入失败: '+(r.error||r.ret||'未知错误'),'err');
+  if(!r.ok)return doneModal('刷入失败',r.error||r.ret||'未知错误','err');
   if(r.async){startJobPoll('正在刷写固件...')}
-  else{notice(`刷写完成 (${r.total_ms||0} ms)`);refreshAll()}
+  else{doneModal('刷写完成',`耗时 ${r.total_ms||0} ms`,'ok');refreshAll()}
 }
 async function updateUboot(){
   const sha=curSha8();if(!sha)return notice('请先上传 U-Boot .uimg','warn');
@@ -446,47 +486,46 @@ async function updateUboot(){
   const q=`slot=${encodeURIComponent(sl)}&confirm=${sha}`+(ip?`&ip=${encodeURIComponent(ip)}`:'');
   openModal('正在更新 ZWRT U-Boot...','正在校验并写入槽位，请勿断电！');
   const r=await api('/uboot-update?'+q,'POST');
-  closeModal();
-  if(r.ok){notice(`U-Boot 更新成功 (${r.bytes} B, ${r.ms} ms)`);refreshAll()}
-  else notice('U-Boot 更新失败: '+(r.error||r.ret),'err');
+  if(r.ok){doneModal('U-Boot 更新成功',`写入 ${r.bytes} B · 耗时 ${r.ms} ms`,'ok');refreshAll()}
+  else doneModal('U-Boot 更新失败',r.error||r.ret||'未知错误','err');
 }
 async function bootRam(){
   if(!confirm('从内存直接启动当前上传的 FIT 内核（不写闪存）？'))return;
   const r=await api('/boot-ram','POST');
-  notice(r.ok?(r.msg||'正在内存启动...'):('失败: '+r.error),r.ok?'ok':'err');
+  doneModal(r.ok?'正在内存启动':'启动失败',r.ok?(r.msg||'已触发内存启动'):(r.error||'未知错误'),r.ok?'ok':'err');
 }
 async function verifyBoot(){
   openModal('正在校验引导区...','计算引导区与槽位 SHA256...');
   const r=await api('/verify-boot','POST');
-  closeModal();
   const u=r.uboot_slots_768k||{};
-  notice(r.ok?`校验通过 SHA256=${(u.sha256||'').slice(0,16)}`:('失败: '+(r.error||r.ret)),r.ok?'ok':'err');
+  doneModal(r.ok?'引导区校验通过':'引导区校验失败',r.ok?`SHA256: ${(u.sha256||'').slice(0,16)}`:(r.error||r.ret||'未知错误'),r.ok?'ok':'err');
 }
 async function bootCtrl(act){
   const r=await api('/boot-ctrl?action='+encodeURIComponent(act),'POST');
-  notice(r.ok?(r.msg||'操作完成'):('失败: '+r.error),r.ok?'ok':'err');
+  doneModal(r.ok?'操作完成':'操作失败',r.ok?(r.msg||'已生效'):(r.error||'未知错误'),r.ok?'ok':'err');
   if(r.ok&&act!=='phy-reset')refreshAll();
 }
 async function doReboot(){
   if(!confirm('确认立即重启设备？'))return;
   const r=await api('/reboot','POST');
-  notice(r.msg||'设备正在重启...','warn');
+  doneModal('设备正在重启',r.msg||'设备正在重启，请稍候重新连接...','warn');
 }
 function startJobPoll(initTitle='正在执行闪存任务...'){
+  if(jobTimer)return;
   openModal(initTitle,'请勿断电或刷新页面...',0);
-  clearInterval(jobTimer);
   jobTimer=setInterval(async()=>{
     const j=await api('/flash-status');pollLogs();
     const p=Math.min(100,j.pct||0);
-    const ttl=j.active?`执行中: ${j.mode||''} (${j.desc||''})`:(j.err?'任务失败':'任务完成');
     const sub=`进度 ${j.done_blks||0} 块 · 耗时 ${j.ms||0} ms`+(j.err?` · 错误: ${j.error||j.err}`:'');
-    openModal(ttl,sub,p,!j.active);
-    if(!j.active){
-      clearInterval(jobTimer);jobTimer=null;
-      setTimeout(closeModal,j.err?3000:1200);
-      notice(j.err?('任务失败: '+(j.error||j.err)):`操作成功 (${j.ms||0} ms)`,j.err?'err':'ok');
-      refreshAll();
+    if(j.active){
+      openModal(`执行中: ${j.mode||''} (${j.desc||''})`,sub,p,false);
+      return;
     }
+    clearInterval(jobTimer);jobTimer=null;
+    const okTtl=String(j.mode||'').includes('ERASE')?'擦除完成':'刷写完成';
+    doneModal(j.err?'任务失败':okTtl,sub,j.err?'err':'ok');
+    refreshAll();
+    if(loaded.stor)loadFlash();
   },500);
 }
 
@@ -504,36 +543,37 @@ async function loadFlash(){
     const wr=p.policy==='WRITABLE'&&!roProbe;
     return `<tr><td><b>${esc(p.name)}</b></td><td class="mono">${esc(p.off)}</td><td class="mono">${fmtB(p.size)}</td>`+
       `<td><span class="pill ${wr?'ok':'warn'}">${esc(p.policy)}</span></td>`+
-      `<td class="row" style="margin:0"><a class="btn" href="/dump?target=${encodeURIComponent(p.name)}">备份</a>`+
+      `<td class="row" style="margin:0"><button onclick="dumpPart('${esc(p.name)}')">备份</button>`+
       `<button onclick="verifyPart('${esc(p.name)}')">校验</button>`+
       (wr?`<button onclick="writePart('${esc(p.name)}')">写入</button><button class="warn" onclick="erasePart('${esc(p.name)}')">擦除</button>`:'')+
       `</td></tr>`;
   }).join('');
 }
-function dumpFull(){location.href='/dump?off=0&len='+(ST&&ST.flash&&ST.flash.total_bytes||0x8000000)}
+function dumpPart(name){downloadFile('/dump?target='+encodeURIComponent(name),`正在备份分区 ${name}...`,name+'.bin')}
+function dumpFull(){downloadFile('/dump?off=0&len='+(ST&&ST.flash&&ST.flash.total_bytes||0x8000000),'正在备份整片闪存...','full-flash.bin')}
 async function verifyPart(name){
   openModal(`校验 ${name}...`,'扫描坏块与 SHA256...');
   const r=await api('/verify?target='+encodeURIComponent(name));
-  closeModal();
-  if(r.ok)notice(`${name}: ${r.all_ff?'全0xFF':'有效'} SHA=${(r.sha256||'').slice(0,16)} bad=${r.bad} ecc=${r.ecc_c}/${r.ecc_u}`);
-  else notice('失败: '+(r.error||r.ret),'err');
+  if(r.ok)doneModal('分区校验完成',`${name}: ${r.all_ff?'全0xFF':'有效'} · SHA=${(r.sha256||'').slice(0,16)} · bad=${r.bad} ecc=${r.ecc_c}/${r.ecc_u}`,'ok');
+  else doneModal('分区校验失败',r.error||r.ret||'未知错误','err');
 }
 async function writePart(name){
   const sha=curSha8();if(!sha)return notice('请先在「固件与引导」上传镜像','warn');
   if(!confirm(`确认将 ${ST.last_upload.name} 写入分区 ${name}？`))return;
   const r=await api(`/flash-write?async=1&target=${encodeURIComponent(name)}&confirm=${sha}`,'POST');
-  if(r.ok){startJobPoll(`正在写入分区 ${name}...`)}else notice('写入被拒绝: '+(r.error||r.ret),'err');
+  if(r.ok){startJobPoll(`正在写入分区 ${name}...`)}else doneModal('写入被拒绝',r.error||r.ret||'未知错误','err');
 }
 async function erasePart(name){
   if(!confirm(`危险：确认擦除整个分区 ${name}？`))return;
   const r=await api(`/flash-erase?async=1&target=${encodeURIComponent(name)}&confirm=ERASE`,'POST');
-  if(r.ok){startJobPoll(`正在擦除分区 ${name}...`)}else notice('擦除失败: '+(r.error||r.ret),'err');
+  if(r.ok){startJobPoll(`正在擦除分区 ${name}...`)}else doneModal('擦除失败',r.error||r.ret||'未知错误','err');
 }
 async function applyPreset(){
   const p=$('pt-preset').value;
   if(!confirm(`确认切换分区预设为 ${p}？`))return;
+  openModal('正在切换分区预设...',`目标预设: ${p}`);
   const r=await api('/part-table?preset='+encodeURIComponent(p),'POST');
-  notice(r.ok?'分区表已更新':('失败: '+(r.error||r.ret)),r.ok?'ok':'err');
+  doneModal(r.ok?'分区表已更新':'切换失败',r.ok?`已应用分区预设: ${p}`:(r.error||r.ret||'未知错误'),r.ok?'ok':'err');
   if(r.ok){refreshAll();loadFlash()}
 }
 async function loadUbi(){
@@ -544,39 +584,42 @@ async function loadUbi(){
   const ro=ST&&ST.probe_ro;
   $('tb-ubi').innerHTML=(r.volumes||[]).length?r.volumes.map(v=>
     `<tr><td class="mono">${v.id}</td><td><b>${esc(v.name)}</b></td><td class="mono">${v.size_kib} KiB (${v.reserved_pebs} PEB)</td>`+
-    `<td class="row" style="margin:0"><a class="btn" href="/ubi/dump?part=${encodeURIComponent(pt)}&vol_id=${v.id}">备份</a>`+
+    `<td class="row" style="margin:0"><button onclick="ubiDump('${esc(pt)}',${v.id},'${esc(v.name)}')">备份</button>`+
     (ro?'':`<button onclick="ubiWrite('${esc(pt)}',${v.id},'${esc(v.name)}')">写入</button><button class="warn" onclick="ubiDel('${esc(pt)}',${v.id},'${esc(v.name)}')">删</button>`)+
     `</td></tr>`).join(''):'<tr><td colspan="4" class="meta">无 UBI 卷</td></tr>';
 }
+function ubiDump(pt,id,nm){downloadFile(`/ubi/dump?part=${encodeURIComponent(pt)}&vol_id=${id}`,`正在备份 UBI 卷 ${nm}...`,nm+'.bin')}
 async function ubiWrite(pt,id,nm){
   const sha=curSha8();if(!sha)return notice('请先上传要写入该卷的文件','warn');
   if(!confirm(`将 ${ST.last_upload.name} 写入 UBI 卷 ${nm} (id=${id})？`))return;
+  openModal(`正在写入 UBI 卷 ${nm}...`,`分区 ${pt} · 卷 ID=${id}，请勿断电！`);
   const r=await api(`/ubi/write-vol?part=${encodeURIComponent(pt)}&vol_id=${id}&confirm=${sha}`,'POST');
-  notice(r.ok?`UBI 卷 ${nm} 写入完成`:('失败: '+(r.error||r.ret)),r.ok?'ok':'err');if(r.ok)loadUbi();
+  doneModal(r.ok?'UBI 卷写入完成':'UBI 卷写入失败',r.ok?`已写入卷 ${nm} (${pt})`:(r.error||r.ret||'未知错误'),r.ok?'ok':'err');if(r.ok)loadUbi();
 }
 async function ubiDel(pt,id,nm){
   if(!confirm(`确认删除 UBI 卷 ${nm}？`))return;
+  openModal(`正在删除 UBI 卷 ${nm}...`,`目标分区 ${pt}`);
   const r=await api(`/ubi/edit?part=${encodeURIComponent(pt)}&op=remove&vol_id=${id}&confirm=UBI`,'POST');
-  notice(r.ok?'已删除':'失败: '+(r.error||r.ret),r.ok?'ok':'err');if(r.ok)loadUbi();
+  doneModal(r.ok?'UBI 卷已删除':'删除失败',r.ok?`已删除卷 ${nm}`:(r.error||r.ret||'未知错误'),r.ok?'ok':'err');if(r.ok)loadUbi();
 }
 async function ubiOp(op){
   const pt=$('ubi-part').value.trim()||'ubi',cf=op==='format'?'FORMAT':'UBI';
   if(!confirm(`危险：确认对分区 ${pt} 执行 UBI ${op==='format'?'整区格式化':'清空所有卷'}？`))return;
   openModal(`正在执行 UBI ${op==='format'?'格式化':'清空卷'}...`,`目标分区 ${pt}，请勿断电！`);
   const r=await api(`/ubi/edit?part=${encodeURIComponent(pt)}&op=${op}&confirm=${cf}`,'POST');
-  closeModal();
-  notice(r.ok?`UBI ${op} 完成`:('失败: '+(r.error||r.ret)),r.ok?'ok':'err');if(r.ok)loadUbi();
+  doneModal(r.ok?`UBI ${op==='format'?'格式化':'清空卷'}完成`:'UBI 操作失败',r.ok?`目标分区 ${pt}`:(r.error||r.ret||'未知错误'),r.ok?'ok':'err');if(r.ok)loadUbi();
 }
 async function ubiCreate(){
   const pt=$('ubi-part').value.trim()||'ubi',nm=$('ubi-new-name').value.trim(),pebs=$('ubi-new-pebs').value.trim();
   if(!nm||!pebs)return notice('请输入卷名和 PEB 数量','warn');
+  openModal(`正在创建 UBI 卷 ${nm}...`,`分配 ${pebs} PEB (${pt})`);
   const r=await api(`/ubi/edit?part=${encodeURIComponent(pt)}&op=create&name=${encodeURIComponent(nm)}&pebs=${pebs}&confirm=UBI`,'POST');
-  notice(r.ok?'已创建卷 '+nm:'失败: '+(r.error||r.ret),r.ok?'ok':'err');if(r.ok)loadUbi();
+  doneModal(r.ok?'UBI 卷创建完成':'创建失败',r.ok?`已创建卷 ${nm} (${pebs} PEB)`:(r.error||r.ret||'未知错误'),r.ok?'ok':'err');if(r.ok)loadUbi();
 }
 async function loadHealth(){
   openModal('全盘健康扫描中...','检测 ECC、磨损与坏块...');
-  const h=await api('/nand-health');closeModal();
-  if(!h.ok){$('health-box').textContent='失败: '+h.error;return notice('失败: '+h.error,'err')}
+  const h=await api('/nand-health');
+  if(!h.ok){$('health-box').textContent='失败: '+h.error;return doneModal('健康扫描失败',h.error||'未知错误','err')}
   const pct=Math.max(0,Math.min(100,h.health_score||0));
   const usedP=Math.round((h.used_blocks||0)*100/(h.total_blocks||1));
   const bads=(h.bad_list||[]).map(b=>`#${b.blk}(${b.off})`).join(', ')||'无';
@@ -586,6 +629,7 @@ async function loadHealth(){
     `<div class="kv" style="margin-top:8px"><b>总块/已用/空白</b><span>${h.total_blocks} / ${h.used_blocks} (${usedP}%) / ${h.erased_blocks}</span>`+
     `<b>ECC 状态</b><span>正常 ${h.ecc_clean} · 纠错 ${h.ecc_corrected} · 高磨损 ${h.ecc_high_wear} · 不可纠 ${h.ecc_uncorrectable}</span>`+
     `<b>坏块 (${h.bad_blocks})</b><span class="mono">${esc(bads)}</span></div>`;
+  doneModal('健康扫描完成',`健康评分 ${pct}/100 (${h.verdict}) · 坏块 ${h.bad_blocks} · 耗时 ${h.ms} ms`,pct>=80?'ok':pct>=50?'warn':'err');
 }
 function checkHexRange(){
   const max=(ST&&ST.flash&&ST.flash.total_bytes)||0x8000000;
@@ -599,22 +643,22 @@ async function hexRead(){
   $('hx-out').classList.remove('hide');
   $('hx-out').textContent=r.ok?`off=${r.off} page=${r.page} blk=${r.blk} ecc=${r.ecc_level} ${r.writable?'RW':'RO'}\n${r.hex}${r.oob_hex?'\nOOB:\n'+r.oob_hex:''}`:('读取失败: '+r.error);
 }
-function hexDump(){const rg=checkHexRange();if(rg)location.href=`/dump?off=${hex(rg.o)}&len=${hex(rg.l)}`}
+function hexDump(){const rg=checkHexRange();if(rg)downloadFile(`/dump?off=${hex(rg.o)}&len=${hex(rg.l)}`,`正在下载区间 ${hex(rg.o)}..${hex(rg.o+rg.l)}...`,`dump-${hex(rg.o)}.bin`)}
 async function hexErase(){
   const rg=checkHexRange();if(!rg)return;
   if(!confirm(`确认擦除 [${hex(rg.o)}..${hex(rg.o+rg.l)})？`))return;
   openModal('擦除区间...',`${hex(rg.o)}..${hex(rg.o+rg.l)}`);
   const r=await api(`/flash/erase-range?off=${hex(rg.o)}&len=${hex(rg.l)}&confirm=ERASE`,'POST');
-  closeModal();
-  notice(r.ok?'区间擦除完成':'失败: '+(r.error||r.ret),r.ok?'ok':'err');
+  doneModal(r.ok?'区间擦除完成':'区间擦除失败',r.ok?`已擦除 [${hex(rg.o)}..${hex(rg.o+rg.l)})`:(r.error||r.ret||'未知错误'),r.ok?'ok':'err');
 }
 
 // Tab 3: 网络与环境变量
 async function setPermIp(){
   const ip=$('ip-perm').value.trim();if(!ip)return notice('请输入 IP (如 192.168.1.1)','warn');
   if(!confirm(`将恢复 IP 永久修改为 ${ip} 并写回 U-Boot 槽位？`))return;
+  openModal('正在写入永久 IP...',`目标地址 ${ip}，请勿断电！`);
   const r=await api('/set-ip?ip='+encodeURIComponent(ip),'POST');
-  notice(r.ok?`永久 IP 已写入 (${ip})，重启生效`:('失败: '+(r.error||r.ret)),r.ok?'ok':'err');
+  doneModal(r.ok?'永久 IP 已写入':'写入失败',r.ok?`永久恢复 IP 已设为 ${ip}，重启生效`:(r.error||r.ret||'未知错误'),r.ok?'ok':'err');
 }
 async function saveNetCfg(){
   const q=`dhcpd=${$('n-dhcp').checked?1:0}&dnsd=${$('n-dns').checked?1:0}&telnetd=${$('n-tel').checked?1:0}&net_abort=${$('n-ab').checked?1:0}&dns_domain=${encodeURIComponent($('n-dom').value.trim())}&net_abort_ms=${$('n-ms').value||1200}`;
@@ -638,9 +682,10 @@ async function loadStockEnv(){
   $('ev-stock-out').textContent=r.text||'(空)';
 }
 async function exportStockEnv(heal){
+  openModal('正在导出引导 Env...','生成引导环境镜像...');
   const r=await api('/env/export-stock?heal_chain='+(heal?1:0),'POST');
-  if(r.ok){notice('已生成原厂 Env 镜像，开始下载');location.href='/env/download-staged'}
-  else notice('导出失败: '+(r.error||r.ret),'err');
+  if(r.ok)downloadFile('/env/download-staged','正在下载引导 Env 镜像...','boot-env.bin');
+  else doneModal('导出失败',r.error||r.ret||'未知错误','err');
 }
 
 // Tab 4: 控制台与诊断
@@ -659,10 +704,13 @@ async function psciProbe(){
   refreshAll();
 }
 async function exportDiag(){
+  openModal('正在导出诊断快照...','采集设备状态、分区表与运行日志...');
   const [st,fl,lg]=await Promise.all([api('/status'),api('/flash'),api('/logs/poll?since=0')]);
   const txt=`=== ZWRT U-Boot Diagnostic Snapshot ===\n[STATUS]\n${JSON.stringify(st,null,2)}\n\n[FLASH]\n${JSON.stringify(fl,null,2)}\n\n[LOGS]\n${(lg.logs||[]).map(x=>`[${x.seq}] ${x.ms}ms ${x.cat}: ${x.msg}`).join('\n')}\n`;
-  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([txt],{type:'text/plain'}));
-  a.download='zwrt-uboot-diag.txt';a.click();notice('已导出诊断快照');
+  const u=URL.createObjectURL(new Blob([txt],{type:'text/plain'}));
+  const a=document.createElement('a');a.href=u;a.download='zwrt-uboot-diag.txt';a.click();
+  setTimeout(()=>URL.revokeObjectURL(u),10000);
+  doneModal('导出完成','zwrt-uboot-diag.txt','ok');
 }
 
 // 实时操作日志（已修复后端 /logs/poll 刷写期放行）

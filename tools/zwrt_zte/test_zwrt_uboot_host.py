@@ -345,50 +345,6 @@ def run_tests(uimg_paths: list):
             assert "PROBE-RO read-only diagnostic image" not in r_pun.stdout, "PROBE-RO flash notice leaked into --uninstall"
             print("  [PASS] C installer PROBE-RO banner & action-gating E2E tests")
 
-            # 5e. C installer SR1010 1 MiB mtd0 (1m-sr1010) E2E tests
-            f_sr_uimg = os.path.join(td, "sr1010-zx279133.uimg")
-            open(f_sr_uimg, "wb").write(uimg)
-            inst_sr = os.path.join(td, "inst-sr1010")
-            subprocess.run([builder, "--host", "--board", "sr1010", "--soc", "zx279133",
-                            "--compat", "zte,sr1010", f_sr_uimg, inst_sr],
-                           check=True, stdout=subprocess.DEVNULL)
-            stock1_sr = bytearray(b"\xff" * 0x100000)
-            stock1_sr[0x00:0x04] = bytes.fromhex("fe0100ea")
-            stock1_sr[0x10:0x14] = b"132s"
-            struct.pack_into("<I", stock1_sr, 0x14, 0x0000a000)
-            stock1_sr[0x9000:0x40000] = b"\x00" * (0x40000 - 0x9000)
-            sr_bc = "setenv bootargs console=ttyAMA0,115200n8 root=/dev/mtdblock7 ro rootfstype=squashfs  mem=$(memsize);"
-            sr_env_body = f"bootcmd={sr_bc}\x00bootdelay=2\x00memsize=512M\x00\x00".encode().ljust(0x20000 - 4, b"\x00")
-            struct.pack_into("<I", stock1_sr, 0x80000, zlib.crc32(sr_env_body) & 0xffffffff)
-            stock1_sr[0x80004:0xa0000] = sr_env_body
-            f_sr_in = os.path.join(td, "sr1010_mtd0.bin")
-            f_sr_out1 = os.path.join(td, "sr1010_out1.bin")
-            f_sr_out2 = os.path.join(td, "sr1010_out2.bin")
-            f_sr_un = os.path.join(td, "sr1010_un.bin")
-            open(f_sr_in, "wb").write(stock1_sr)
-            r_sr_chk = subprocess.run([inst_sr, "--sim-file", f_sr_in, "--check"],
-                                      check=True, capture_output=True, text=True)
-            assert "1m-sr1010" in r_sr_chk.stdout
-            subprocess.run([inst_sr, "--sim-file", f_sr_in, "--flash", "--sim-out", f_sr_out1],
-                           check=True, stdout=subprocess.DEVNULL)
-            sr_d1 = open(f_sr_out1, "rb").read()
-            assert sr_d1[:0x40000] == bytes(stock1_sr[:0x40000])
-            assert sr_d1[0x40000:0x40000 + len(uimg)] == uimg
-            assert all(b == 0xff for b in sr_d1[0xa0000:])
-            sr_kvs = dict(item.decode().split("=", 1) for item in sr_d1[0x80004:0xa0000].split(b"\x00") if item and b"=" in item)
-            assert sr_kvs["bootcmd"] == sr_bc + " run ub_boot; setenv bootargs ${bootargs} ;"
-            assert sr_kvs["ub_boot"] == "run ub_a" and "bootm go wps" in sr_kvs["ub_go"]
-            subprocess.run([inst_sr, "--sim-file", f_sr_out1, "--flash", "--sim-out", f_sr_out2],
-                           check=True, stdout=subprocess.DEVNULL)
-            assert open(f_sr_out2, "rb").read() == sr_d1, "SR1010 re-flash not idempotent"
-            subprocess.run([inst_sr, "--sim-file", f_sr_out1, "--uninstall", "--sim-out", f_sr_un],
-                           check=True, stdout=subprocess.DEVNULL)
-            sr_du = open(f_sr_un, "rb").read()
-            assert all(b == 0xff for b in sr_du[0x40000:0x80000])
-            sr_ukvs = dict(item.decode().split("=", 1) for item in sr_du[0x80004:0xa0000].split(b"\x00") if item and b"=" in item)
-            assert sr_ukvs["bootcmd"] == sr_bc and "ub_boot" not in sr_ukvs
-            print("  [PASS] C installer SR1010 1 MiB (1m-sr1010) E2E tests (check/flash/idempotent/uninstall)")
-
             # 5f. C installer G7716V6 3m-g7716v6 E2E (preserves OEM signed blobs @0x140000..0x200000)
             f_g7_uimg = os.path.join(td, "g7716v6-zx279133.uimg")
             open(f_g7_uimg, "wb").write(uimg)
@@ -525,14 +481,12 @@ def run_tests(uimg_paths: list):
     assert spifc_off == ["zte_dcmg150_defconfig", "zte_fxm6000_defconfig"], (
         f"Unexpected SPIFC_NAND=n defconfigs: {spifc_off}"
     )
-    assert denali_off == ["zte_sr1010_defconfig"], (
-        f"Unexpected DENALI_NAND=n defconfigs: {denali_off}"
-    )
+    assert "zte_sr1010_defconfig" not in defconfigs, "zte_sr1010_defconfig must not exist"
     kcfg_txt = open(os.path.join(repo_root, "board/zte/zx27913x/Kconfig"), encoding="utf-8").read()
     gen_txt = open(os.path.join(repo_root, "tools/zwrt_zte/zwrt_dts_to_uboot.py"), encoding="utf-8").read()
     spifc_rule = "default y if (!ZWRT_BOARD_FXM6000 && !ZWRT_BOARD_DCMG150) || ZWRT_PROBE_EDITION"
     assert spifc_rule in kcfg_txt and spifc_rule in gen_txt, "Kconfig/generator SPIFC default mismatch"
-    print(f"  [PASS] NAND Kconfig gating matrix ({len(defconfigs)} defconfigs: SPIFC=n only fxm6000/dcmg150 prod, DENALI=n only sr1010)")
+    print(f"  [PASS] NAND Kconfig gating matrix ({len(defconfigs)} defconfigs: SPIFC=n only fxm6000/dcmg150 prod, DENALI=n={len(denali_off)})")
 
     # 8. MDIO0 pinmux isolation guard for internal-GEPHY-only ZX279133 boards (BUS=0xff)
     board_c = open(os.path.join(repo_root, "board/zte/zx27913x/zx27913x_board.c"), encoding="utf-8").read()

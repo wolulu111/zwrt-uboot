@@ -1,4 +1,4 @@
-# Rebuild all U-Boot targets on upstream d0bce4ed9961 (2027-01-02)
+# Rebuild all U-Boot targets on upstream 155a3417590c (unified recovery modals, drop 1MiB SR1010)
 name: Build All ZWRT U-Boot Targets (incl. D849N CM)
 
 on:
